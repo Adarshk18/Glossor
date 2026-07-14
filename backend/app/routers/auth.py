@@ -33,7 +33,7 @@ def signup(user_in: UserCreate, db: Session = Depends(get_db)):
 def login(credentials: UserLogin, db: Session = Depends(get_db)):
     invalid_credentials = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        details="Invalid email or password",
+        detail="Invalid email or password",
     )
 
     user = db.query(User).filter(User.email == credentials.email).first()

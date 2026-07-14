@@ -19,5 +19,4 @@ class DocumentResponse(BaseModel):
 class DocumentListResponse(BaseModel):
     documents: list[DocumentResponse]
     total: int
-    page: int
-    size: int
+    

@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.routers import auth, documents
+from app.services.qdrant_service import ensure_collection_exists
 
 app = FastAPI(
     title="Glean",
@@ -10,6 +11,9 @@ app = FastAPI(
     version="0.1.0",
 )
 
+@app.on_event("startup")
+def on_startup():
+    ensure_collection_exists()
 
 origins = [
     "http://localhost:3000",
