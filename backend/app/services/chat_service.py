@@ -171,3 +171,129 @@ def ask_document(
         "conversation_id":  conversation_id,
         "sources": sources_used,
     }
+
+
+def ask_document_stream(
+        question: str,
+        document_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        conversation_id: uuid.UUID | None,
+        db: Session,
+):
+    if conversation_id is None:
+        conversation_id = uuid.uuid4()
+
+    document = db.query(Document).filter(Document.id == document_id).first()
+    if document is None:
+        raise ValueError("Document not found.")
+
+    history = _load_conversation_history(conversation_id, db)
+    if not history:
+        history.append({"role": "system", "content": SYSTEM_PROMPT})
+
+    history.append({"role": "user", "content": question})
+    _save_message(conversation_id, document_id,
+                  owner_id, "user", db, content=question)
+
+    sources_used: list[str] = []
+
+    for _ in range(MAX_TOOL_ITERATIONS):
+        stream = openai_client.chat.completions.create(
+            model=settings.OPENAI_CHAT_MODEL,
+            messages=history,
+            tools=TOOLS,
+            stream=True,
+        )
+
+        content_accumulator = ""
+        tool_call_accumulators: dict[int, dict] = {}
+
+        for chunk in stream:
+            delta = chunk.choices[0].delta
+
+            if delta.content:
+                content_accumulator += delta.content
+                yield {"type": "token", "content": delta.content}
+
+            if delta.tool_calls:
+                for tc_delta in delta.tool_calls:
+                    idx = tc_delta.index
+                    if idx not in tool_call_accumulators:
+                        tool_call_accumulators[idx] = {
+                            "id": "", "name": "", "arguments": ""
+                        }
+                    if tc_delta.id:
+                        tool_call_accumulators[idx]["id"] = tc_delta.id
+                    if tc_delta.function:
+                        if tc_delta.function.name:
+                            tool_call_accumulators[idx]["name"] += tc_delta.function.name
+                        if tc_delta.function.arguments:
+                            tool_call_accumulators[idx]["arguments"] += tc_delta.function.arguments
+
+        if tool_call_accumulators:
+            # A full round of tool calls has now been assembled from
+            # deltas - record the assistant's request, then execute
+            # each tool and feed results back.
+            assistant_tool_calls = [
+                {
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                }
+                for tc in tool_call_accumulators.values()
+            ]
+
+            history.append({
+                "role": "assistant",
+                "content": content_accumulator or None,
+                "tool_calls": assistant_tool_calls,
+            })
+            _save_message(
+                conversation_id, document_id, owner_id, "assistant", db,
+                content=content_accumulator or None,
+                tool_calls=assistant_tool_calls,
+            )
+
+            for tc in tool_call_accumulators.values():
+                yield {"type": "tool_call", "name": tc["name"]}
+
+                arguments = json.loads(
+                    tc["arguments"]) if tc["arguments"] else {}
+                result = execute_tool_call(
+                    tool_name=tc["name"], tool_arguments=arguments,
+                    document_id=str(document_id), owner_id=str(owner_id), db=db,
+                )
+                if tc["name"] == "search_document":
+                    sources_used.append(result)
+
+                history.append(
+                    {"role": "tool", "tool_call_id": tc["id"], "content": result})
+                _save_message(
+                    conversation_id, document_id, owner_id, "tool", db,
+                    content=result, tool_call_id=tc["id"],
+                )
+
+            continue
+        else:
+            # No tool calls this round - content_accumulator holds the
+            # complete final answer, already streamed token-by-token
+            # to the caller above.
+            history.append(
+                {"role": "assistant", "content": content_accumulator})
+            _save_message(
+                conversation_id, document_id, owner_id, "assistant", db,
+                content=content_accumulator,
+            )
+            yield {
+                "type": "done",
+                "conversation_id": str(conversation_id),
+                "sources": sources_used,
+            }
+            return
+
+    yield {
+        "type": "done",
+        "conversation_id": str(conversation_id),
+        "sources": sources_used,
+        "error": "Max tool iterations reached.",
+    }
