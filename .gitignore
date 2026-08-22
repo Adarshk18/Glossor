@@ -17,3 +17,4 @@ frontend/out/
 
 .DS_Store
 backend/.e2e-*
+docs/*.pdf

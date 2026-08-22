@@ -48,7 +48,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
         <div className="mb-8 flex items-center gap-3">
           <Mark />
           <div>
-            <p className="text-lg font-semibold tracking-tight">Glean</p>
+            <p className="text-lg font-semibold tracking-tight">Glossor</p>
             <p className="text-sm text-[var(--ink-soft)]">
               Ask anything about your PDFs
             </p>

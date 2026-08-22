@@ -129,6 +129,7 @@ export const api = {
 
 export type StreamEvent =
   | { type: "start"; conversation_id: string }
+  | { type: "provider"; name: "openai" | "groq" | string }
   | { type: "token"; content: string }
   | { type: "tool_call"; name: string }
   | { type: "done"; conversation_id: string; sources: string[]; error?: string }

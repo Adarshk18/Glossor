@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Glean — chat with your documents",
+  title: "Glossor — chat with your documents",
   description: "Upload a PDF and ask questions about it.",
 };
 

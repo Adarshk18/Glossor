@@ -4,9 +4,8 @@ import uuid
 
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.models import ChatMessage, Document
-from app.services.embedding_service import client as openai_client
+from app.services.llm_service import ChatBackend
 from app.services.tools_service import TOOLS, execute_tool_call
 
 logger = logging.getLogger(__name__)
@@ -100,16 +99,17 @@ def ask_document(
     )
 
     sources_used: list[str] = []
+    backend = ChatBackend()
 
     for _ in range(MAX_TOOL_ITERATIONS):
         try:
-            response = openai_client.chat.completions.create(
-                model=settings.OPENAI_CHAT_MODEL,
+            response = backend.create(
                 messages=history,
                 tools=TOOLS,
+                stream=False,
             )
         except Exception:
-            logger.exception("OpenAI chat completion failed")
+            logger.exception("Chat completion failed on OpenAI and Groq")
             fallback = (
                 "I couldn't reach the language model. Please try again in a moment."
             )
@@ -125,6 +125,7 @@ def ask_document(
                 "answer": fallback,
                 "conversation_id": conversation_id,
                 "sources": sources_used,
+                "provider": backend.provider,
             }
 
         message = response.choices[0].message
@@ -203,6 +204,7 @@ def ask_document(
             "answer": final_answer,
             "conversation_id": conversation_id,
             "sources": sources_used,
+            "provider": backend.provider,
         }
 
     return {
@@ -212,6 +214,7 @@ def ask_document(
         ),
         "conversation_id": conversation_id,
         "sources": sources_used,
+        "provider": backend.provider,
     }
 
 
@@ -238,17 +241,18 @@ def ask_document_stream(
     yield {"type": "start", "conversation_id": str(conversation_id)}
 
     sources_used: list[str] = []
+    backend = ChatBackend()
+    announced_provider = False
 
     for _ in range(MAX_TOOL_ITERATIONS):
         try:
-            stream = openai_client.chat.completions.create(
-                model=settings.OPENAI_CHAT_MODEL,
+            stream = backend.create(
                 messages=history,
                 tools=TOOLS,
                 stream=True,
             )
         except Exception:
-            logger.exception("OpenAI streaming completion failed")
+            logger.exception("Streaming chat failed on OpenAI and Groq")
             yield {
                 "type": "error",
                 "message": (
@@ -256,6 +260,10 @@ def ask_document_stream(
                 ),
             }
             return
+
+        if not announced_provider:
+            yield {"type": "provider", "name": backend.provider}
+            announced_provider = True
 
         content_accumulator = ""
         tool_call_accumulators: dict[int, dict] = {}

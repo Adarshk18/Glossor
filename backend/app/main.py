@@ -20,15 +20,16 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Glean",
+    title="Glossor",
     description="Upload documents and chat with them",
     version="0.1.0",
     lifespan=lifespan,
 )
 
 origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
+    origin.strip()
+    for origin in settings.FRONTEND_ORIGINS.split(",")
+    if origin.strip()
 ]
 
 app.add_middleware(
@@ -52,5 +53,5 @@ def healthcheck():
 @app.get("/", tags=["health"])
 def root():
     return {
-        "message": "Glean API is running. See /docs for interactive API documentation."
+        "message": "Glossor API is running. See /docs for interactive API documentation."
     }

@@ -1,4 +1,4 @@
-const TOKEN_KEY = "glean_token";
+const TOKEN_KEY = "glossor_token";
 
 export function getToken(): string | null {
   if (typeof window === "undefined") return null;

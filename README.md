@@ -1,21 +1,25 @@
-# Glean
+# Glossor
 
-Upload a PDF and chat with it. Glean extracts the text, embeds chunks in Qdrant, and answers with a tool-calling RAG agent over OpenAI.
+A **document agent**. Upload a PDF, Glossor reads it, and you ask questions grounded in the file.
+
+A *gloss* is a note written in the margin of a manuscript to explain the text. A **glossor** is the agent that writes those glosses.
 
 ## Stack
 
 - **Frontend** — Next.js 16 (App Router) + Tailwind
 - **Backend** — FastAPI, SQLAlchemy, Alembic
 - **Postgres** — users, documents, chunks, chat history
-- **Qdrant** — vector search over document chunks
-- **OpenAI** — embeddings (`text-embedding-3-small`) and chat (`gpt-4o-mini`)
+- **Qdrant** — vector search over document chunk embeddings
+- **OpenAI** — embeddings (`text-embedding-3-small`) and primary chat (`gpt-4o-mini`)
+- **Groq** — chat fallback (`llama-3.3-70b-versatile`) if OpenAI fails
 
 ## Prerequisites
 
-- Docker Desktop (for Postgres + Qdrant)
+- Docker Desktop (Postgres + Qdrant)
 - Python 3.12
 - Node.js 20+
-- An OpenAI API key
+- An OpenAI API key (required for embeddings + primary chat)
+- Optional: a Groq API key (chat fallback)
 
 ## Run locally
 
@@ -25,7 +29,7 @@ Upload a PDF and chat with it. Glean extracts the text, embeds chunks in Qdrant,
 docker compose up -d
 ```
 
-Postgres is published on **5650**, Qdrant on **6333**.
+Postgres is on **5650**, Qdrant on **6333**.
 
 ### 2. Backend
 
@@ -33,9 +37,8 @@ Postgres is published on **5650**, Qdrant on **6333**.
 cd backend
 python -m venv venv
 # Windows: venv\Scripts\activate
-# macOS/Linux: source venv/bin/activate
 pip install -r requirements.txt
-copy .env.example .env   # then edit OPENAI_API_KEY and SECRET_KEY
+copy .env.example .env   # then set OPENAI_API_KEY, SECRET_KEY, optional GROQ_API_KEY
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
@@ -47,17 +50,20 @@ API docs: http://localhost:8000/docs
 ```bash
 cd frontend
 npm install
-copy .env.example .env.local   # Windows; or cp on macOS/Linux
+copy .env.example .env.local
 npm run dev
 ```
 
-Open http://localhost:3000 — sign up, upload a PDF, and ask a question.
+Open http://localhost:3000 — sign up, upload a PDF, ask a question.
 
 ## How it works
 
 1. Sign up / log in (JWT).
-2. Upload a PDF (max 20MB). Ingestion runs in the background: extract → chunk → embed → Qdrant.
-3. Chat streams tokens over SSE. The model calls `search_document` (vector search scoped to that file and user) before answering.
+2. Upload a PDF (max 20MB). Ingestion runs in the background: extract → chunk (~500 tokens, 50 overlap) → embed → Qdrant, scoped to that user and document.
+3. Chat streams tokens over SSE. The model must call `search_document` (vector search) before answering from the file.
+
+Interview-depth writeup: `docs/Glossor-Interview-Guide.pdf`  
+Free public deploy: `docs/DEPLOY.md`
 
 ## API surface
 
@@ -71,6 +77,6 @@ Open http://localhost:3000 — sign up, upload a PDF, and ask a question.
 | `GET` | `/documents/{id}` | Status + errors |
 | `DELETE` | `/documents/{id}` | File + vectors |
 | `POST` | `/chat/{id}` | Non-streaming answer |
-| `POST` | `/chat/{id}/stream` | SSE (`token`, `tool_call`, `done`) |
+| `POST` | `/chat/{id}/stream` | SSE (`token`, `tool_call`, `provider`, `done`) |
 | `GET` | `/chat/{id}/conversations` | Threads for a file |
 | `GET` | `/chat/{id}/history/{conversation_id}` | Messages |

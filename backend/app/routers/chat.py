@@ -62,6 +62,7 @@ def chat_with_document(
         answer=result["answer"],
         conversation_id=result["conversation_id"],
         sources=result["sources"],
+        provider=result.get("provider", "openai"),
     )
 
 

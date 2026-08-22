@@ -28,6 +28,7 @@ class ChatResponse(BaseModel):
     answer: str
     conversation_id: uuid.UUID
     sources: list[str]
+    provider: str = "openai"
 
 
 class ConversationHistoryResponse(BaseModel):
