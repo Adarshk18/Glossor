@@ -1,4 +1,4 @@
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader
 
 
 class PDFExtractionError(Exception):
@@ -9,14 +9,15 @@ def extract_text_from_pdf(file_path: str) -> str:
     try:
         reader = PdfReader(file_path)
     except Exception as e:
-        raise PDFExtractionError(f"Failed to read PDF file: {e}")
+        raise PDFExtractionError(f"Failed to read PDF file: {e}") from e
 
     if reader.is_encrypted:
         try:
             reader.decrypt("")
         except Exception as e:
             raise PDFExtractionError(
-                "This PDF is password-protected and cannot be processed.")
+                "This PDF is password-protected and cannot be processed."
+            ) from e
 
     page_texts = []
     for page_number, page in enumerate(reader.pages, start=1):

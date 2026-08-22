@@ -2,25 +2,34 @@ import os
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, BackgroundTasks
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from sqlalchemy.orm import Session
-
 
 from app.core.deps import get_current_user
 from app.database import get_db
-from app.models import User, Document
-from app.schemas.document import DocumentResponse, DocumentListResponse
-from app.services.document_service import process_document, delete_document
-
+from app.models import Document, User
+from app.schemas.document import DocumentListResponse, DocumentResponse
+from app.services.document_service import delete_document, process_document
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
-
-UPLOAD_DIR = Path("uploads")
+UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 
-ALLOWED_CONTENT_TYPES = {"application/pdf"}
 MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024
+
+
+def _is_pdf(file: UploadFile) -> bool:
+    filename = (file.filename or "").lower()
+    return filename.endswith(".pdf") or file.content_type == "application/pdf"
 
 
 @router.post("/upload", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
@@ -30,13 +39,18 @@ async def upload_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if file.content_type not in ALLOWED_CONTENT_TYPES:
+    if not _is_pdf(file):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid file type. Only PDF files are allowed.",
         )
 
     file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded file is empty.",
+        )
     if len(file_bytes) > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -44,14 +58,14 @@ async def upload_document(
         )
 
     safe_filename = f"{uuid.uuid4()}.pdf"
-    file_path = UPLOAD_DIR / safe_filename
+    file_path = (UPLOAD_DIR / safe_filename).resolve()
 
     with open(file_path, "wb") as f:
         f.write(file_bytes)
 
     new_document = Document(
         owner_id=current_user.id,
-        filename=file.filename,
+        filename=file.filename or safe_filename,
         file_path=str(file_path),
         status="pending",
     )
@@ -59,7 +73,9 @@ async def upload_document(
     db.commit()
     db.refresh(new_document)
 
-    background_tasks.add_task(process_document, new_document.id, db)
+    # Do not pass the request-scoped Session into the background task —
+    # FastAPI closes it as soon as the response is sent.
+    background_tasks.add_task(process_document, new_document.id)
     return new_document
 
 
@@ -68,8 +84,12 @@ def list_documents(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    documents = db.query(Document).filter(
-        Document.owner_id == current_user.id).order_by(Document.created_at.desc()).all()
+    documents = (
+        db.query(Document)
+        .filter(Document.owner_id == current_user.id)
+        .order_by(Document.created_at.desc())
+        .all()
+    )
     return DocumentListResponse(documents=documents, total=len(documents))
 
 
@@ -79,8 +99,11 @@ def get_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    document = db.query(Document).filter(
-        Document.id == document_id, Document.owner_id == current_user.id).first()
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id, Document.owner_id == current_user.id)
+        .first()
+    )
     if not document:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -107,7 +130,6 @@ def delete_document_endpoint(
             detail="Document not found.",
         )
 
-    # removing the file from the disk
     if os.path.exists(document.file_path):
         os.remove(document.file_path)
 

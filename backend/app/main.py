@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -5,15 +7,24 @@ from app.config import settings
 from app.routers import auth, documents, chat
 from app.services.qdrant_service import ensure_collection_exists
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        ensure_collection_exists()
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not connect to Qdrant at {settings.QDRANT_URL}: {exc}"
+        ) from exc
+    yield
+
+
 app = FastAPI(
     title="Glean",
     description="Upload documents and chat with them",
     version="0.1.0",
+    lifespan=lifespan,
 )
-
-@app.on_event("startup")
-def on_startup():
-    ensure_collection_exists()
 
 origins = [
     "http://localhost:3000",
@@ -40,4 +51,6 @@ def healthcheck():
 
 @app.get("/", tags=["health"])
 def root():
-    return {"message": "Glean SaaS API is running. See /docs for interactive API documentation."}
+    return {
+        "message": "Glean API is running. See /docs for interactive API documentation."
+    }

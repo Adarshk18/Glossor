@@ -1,32 +1,35 @@
-from fastapi import APIRouter, HTTPException, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.core.security import hash_password, verify_password, create_access_token
+from app.core.deps import get_current_user
+from app.core.security import create_access_token, hash_password, verify_password
 from app.database import get_db
 from app.models import User
-from app.schemas.user import UserCreate, UserLogin, UserResponse, Token
+from app.schemas.user import Token, UserCreate, UserLogin, UserResponse
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-@router.post("/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/signup", response_model=Token, status_code=status.HTTP_201_CREATED)
 def signup(user_in: UserCreate, db: Session = Depends(get_db)):
-    exisiting_user = db.query(User).filter(User.email == user_in.email).first()
-    if exisiting_user is not None:
+    email = user_in.email.lower()
+    existing_user = db.query(User).filter(User.email == email).first()
+    if existing_user is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="An email with this account already exists."
+            detail="An account with this email already exists.",
         )
 
     new_user = User(
-        email=user_in.email,
+        email=email,
         hashed_password=hash_password(user_in.password),
     )
-
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
-    return new_user
+
+    access_token = create_access_token(data={"sub": str(new_user.id)})
+    return Token(access_token=access_token)
 
 
 @router.post("/login", response_model=Token)
@@ -36,12 +39,17 @@ def login(credentials: UserLogin, db: Session = Depends(get_db)):
         detail="Invalid email or password",
     )
 
-    user = db.query(User).filter(User.email == credentials.email).first()
+    user = db.query(User).filter(User.email == credentials.email.lower()).first()
     if user is None:
         raise invalid_credentials
 
     if not verify_password(credentials.password, user.hashed_password):
-        return invalid_credentials
+        raise invalid_credentials
 
     access_token = create_access_token(data={"sub": str(user.id)})
     return Token(access_token=access_token)
+
+
+@router.get("/me", response_model=UserResponse)
+def me(current_user: User = Depends(get_current_user)):
+    return current_user

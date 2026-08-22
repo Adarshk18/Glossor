@@ -10,12 +10,12 @@ TOOLS = [
         "function": {
             "name": "search_document",
             "description": (
-                "Search the user's uploaded document for passages"
-                "relevant to a specific query. Use this whenever the"
-                "user asks a question about the CONTENT or anything"
-                "document - facts, figures, explanations, or anything"
-                "that would require reading the document to answer"
-                "accurately. Returns the most relevant text passeges."
+                "Search the user's uploaded document for passages "
+                "relevant to a specific query. Use this whenever the "
+                "user asks a question about the CONTENT of the "
+                "document — facts, figures, explanations, or anything "
+                "that would require reading the document to answer "
+                "accurately. Returns the most relevant text passages."
             ),
             "parameters": {
                 "type": "object",
@@ -23,11 +23,11 @@ TOOLS = [
                     "query": {
                         "type": "string",
                         "description": (
-                            "A focused search query capturing what"
-                            "information is needed - not necessarily"
-                            "the user's exact wording. E.g. if the user"
-                            "asks 'how much did i get charged and"
-                            "when', a good query is 'invoice amount"
+                            "A focused search query capturing what "
+                            "information is needed — not necessarily "
+                            "the user's exact wording. E.g. if the user "
+                            "asks 'how much did I get charged and "
+                            "when', a good query is 'invoice amount "
                             "and date'."
                         ),
                     },
@@ -70,7 +70,7 @@ def execute_search_document(query: str, document_id: str, owner_id: str) -> str:
         return "No relevant passages were found in the document for this query. "
 
     formatted = "\n\n---\n\n".join(
-        f"[Reelevance score: {r['score']:.2f}]\n{r['content']}" for r in results
+        f"[Relevance score: {r['score']:.2f}]\n{r['content']}" for r in results
     )
 
     return formatted

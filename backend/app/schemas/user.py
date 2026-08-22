@@ -1,31 +1,27 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 class UserCreate(BaseModel):
-    email : EmailStr
+    email: EmailStr
     password: str = Field(min_length=8)
 
 
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str  
+    password: str
 
 
 class UserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: uuid.UUID
     email: EmailStr
-    created_at: datetime 
-
-    class Config:
-        from_attributes = True 
+    created_at: datetime
 
 
 class Token(BaseModel):
     access_token: str
     token_type: str = "bearer"
-
-            
-
