@@ -1,16 +1,29 @@
 import json
 import logging
 import uuid
+from typing import Iterator
 
 from sqlalchemy.orm import Session
 
 from app.models import ChatMessage, Document
-from app.services.llm_service import ChatBackend
+from app.services.llm_service import AssistantTurn, ChatBackend
 from app.services.tools_service import TOOLS, execute_tool_call
 
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ITERATIONS = 5
+
+MODEL_UNAVAILABLE_MESSAGE = (
+    "I couldn't reach the language model. Please try again in a moment."
+)
+MAX_ITERATIONS_MESSAGE = (
+    "I wasn't able to complete this request after several tool calls. "
+    "Please try rephrasing your question."
+)
+TOOL_FAILED_RESULT = (
+    "The tool failed, so no result is available. Tell the user the document "
+    "search is temporarily unavailable."
+)
 
 SYSTEM_PROMPT = (
     "You are a helpful assistant that answers questions about a "
@@ -20,14 +33,60 @@ SYSTEM_PROMPT = (
     "itself (filename, upload date). If the document doesn't contain "
     "relevant information to answer a question, say so honestly rather "
     "than making something up. Keep answers clear and concise, and "
-    "cite specific details from the retrieved passages when relevant."
+    "cite specific details from the retrieved passages when relevant. "
+    "The chat window shows plain text, so do not use Markdown (no ** for "
+    "bold, no # headings, no tables); use short paragraphs, and lines "
+    "starting with '- ' for lists."
 )
 
 
-def _load_conversation_history(conversation_id: uuid.UUID, db: Session) -> list[dict]:
+def _drop_incomplete_tool_exchanges(entries: list[dict]) -> list[dict]:
+    """Remove tool calls whose results were never saved, and stray results.
+
+    A stream the client abandons mid-tool-call leaves an assistant tool call
+    without its results. Every provider rejects that history, which would
+    break the conversation for good.
+    """
+    cleaned: list[dict] = []
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        if entry["role"] == "assistant" and entry.get("tool_calls"):
+            call_ids = [tc.get("id") for tc in entry["tool_calls"]]
+            j = i + 1
+            results: list[dict] = []
+            while j < len(entries) and entries[j]["role"] == "tool":
+                results.append(entries[j])
+                j += 1
+            answered = {r.get("tool_call_id") for r in results}
+            if all(call_id in answered for call_id in call_ids):
+                cleaned.append(entry)
+                cleaned.extend(r for r in results if r.get("tool_call_id") in call_ids)
+            i = j
+            continue
+        if entry["role"] == "tool":
+            i += 1
+            continue
+        cleaned.append(entry)
+        i += 1
+    return cleaned
+
+
+def _load_conversation_history(
+    conversation_id: uuid.UUID,
+    document_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    db: Session,
+) -> list[dict]:
+    # Scoped to the owner and document: a conversation_id sent by a client
+    # must never pull another user's messages into the model's context.
     messages = (
         db.query(ChatMessage)
-        .filter(ChatMessage.conversation_id == conversation_id)
+        .filter(
+            ChatMessage.conversation_id == conversation_id,
+            ChatMessage.document_id == document_id,
+            ChatMessage.owner_id == owner_id,
+        )
         .order_by(ChatMessage.created_at.asc())
         .all()
     )
@@ -45,14 +104,7 @@ def _load_conversation_history(conversation_id: uuid.UUID, db: Session) -> list[
             entry["tool_call_id"] = m.tool_call_id
         formatted.append(entry)
 
-    return formatted
-
-
-def _build_messages(conversation_id: uuid.UUID, db: Session) -> list[dict]:
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        *_load_conversation_history(conversation_id, db),
-    ]
+    return _drop_incomplete_tool_exchanges(formatted)
 
 
 def _save_message(
@@ -78,13 +130,13 @@ def _save_message(
     db.commit()
 
 
-def ask_document(
+def _start_question(
     question: str,
     document_id: uuid.UUID,
     owner_id: uuid.UUID,
     conversation_id: uuid.UUID | None,
     db: Session,
-) -> dict:
+) -> tuple[uuid.UUID, list[dict]]:
     if conversation_id is None:
         conversation_id = uuid.uuid4()
 
@@ -92,130 +144,131 @@ def ask_document(
     if document is None:
         raise ValueError("Document not found.")
 
-    history = _build_messages(conversation_id, db)
-    history.append({"role": "user", "content": question})
+    history = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        *_load_conversation_history(conversation_id, document_id, owner_id, db),
+        {"role": "user", "content": question},
+    ]
+    _save_message(conversation_id, document_id, owner_id, "user", db, content=question)
+    return conversation_id, history
+
+
+def _run_tool_turn(
+    turn: AssistantTurn,
+    history: list[dict],
+    conversation_id: uuid.UUID,
+    document_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    db: Session,
+    sources_used: list[str],
+) -> Iterator[str]:
+    """Record the tool calls, run each tool and record its result.
+
+    Yields each tool's name just before it runs.
+    """
+    tool_calls = turn.openai_tool_calls()
+    history.append(
+        {"role": "assistant", "content": turn.content or None, "tool_calls": tool_calls}
+    )
     _save_message(
-        conversation_id, document_id, owner_id, "user", db, content=question
+        conversation_id,
+        document_id,
+        owner_id,
+        "assistant",
+        db,
+        content=turn.content or None,
+        tool_calls=tool_calls,
+    )
+
+    for tc in turn.tool_calls:
+        yield tc.name
+
+        try:
+            arguments = json.loads(tc.arguments) if tc.arguments else {}
+        except json.JSONDecodeError:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            arguments = {}
+
+        try:
+            result = execute_tool_call(
+                tool_name=tc.name,
+                tool_arguments=arguments,
+                document_id=str(document_id),
+                owner_id=str(owner_id),
+                db=db,
+            )
+        except Exception:
+            logger.exception("Tool %s failed", tc.name)
+            db.rollback()
+            result = TOOL_FAILED_RESULT
+        else:
+            if tc.name == "search_document":
+                sources_used.append(result)
+
+        history.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+        _save_message(
+            conversation_id,
+            document_id,
+            owner_id,
+            "tool",
+            db,
+            content=result,
+            tool_call_id=tc.id,
+        )
+
+
+def ask_document(
+    question: str,
+    document_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    conversation_id: uuid.UUID | None,
+    db: Session,
+) -> dict:
+    conversation_id, history = _start_question(
+        question, document_id, owner_id, conversation_id, db
     )
 
     sources_used: list[str] = []
     backend = ChatBackend()
 
-    for _ in range(MAX_TOOL_ITERATIONS):
-        try:
-            response = backend.create(
-                messages=history,
-                tools=TOOLS,
-                stream=False,
-            )
-        except Exception:
-            logger.exception("Chat completion failed on OpenAI and Groq")
-            fallback = (
-                "I couldn't reach the language model. Please try again in a moment."
-            )
-            _save_message(
-                conversation_id,
-                document_id,
-                owner_id,
-                "assistant",
-                db,
-                content=fallback,
-            )
-            return {
-                "answer": fallback,
-                "conversation_id": conversation_id,
-                "sources": sources_used,
-                "provider": backend.provider,
-            }
-
-        message = response.choices[0].message
-
-        if message.tool_calls:
-            assistant_tool_calls = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments,
-                    },
-                }
-                for tc in message.tool_calls
-            ]
-
-            history.append(
-                {
-                    "role": "assistant",
-                    "content": message.content,
-                    "tool_calls": assistant_tool_calls,
-                }
-            )
-            _save_message(
-                conversation_id,
-                document_id,
-                owner_id,
-                "assistant",
-                db,
-                content=message.content,
-                tool_calls=assistant_tool_calls,
-            )
-
-            for tc in message.tool_calls:
-                arguments = json.loads(tc.function.arguments or "{}")
-                result = execute_tool_call(
-                    tool_name=tc.function.name,
-                    tool_arguments=arguments,
-                    document_id=str(document_id),
-                    owner_id=str(owner_id),
-                    db=db,
-                )
-                if tc.function.name == "search_document":
-                    sources_used.append(result)
-
-                history.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": result,
-                    }
-                )
-                _save_message(
-                    conversation_id,
-                    document_id,
-                    owner_id,
-                    "tool",
-                    db,
-                    content=result,
-                    tool_call_id=tc.id,
-                )
-            continue
-
-        final_answer = message.content or ""
-        history.append({"role": "assistant", "content": final_answer})
-        _save_message(
-            conversation_id,
-            document_id,
-            owner_id,
-            "assistant",
-            db,
-            content=final_answer,
-        )
+    def result(answer: str) -> dict:
         return {
-            "answer": final_answer,
+            "answer": answer,
             "conversation_id": conversation_id,
             "sources": sources_used,
             "provider": backend.provider,
         }
 
-    return {
-        "answer": (
-            "I wasn't able to complete this request after several tool calls. "
-            "Please try rephrasing your question."
-        ),
-        "conversation_id": conversation_id,
-        "sources": sources_used,
-        "provider": backend.provider,
-    }
+    for _ in range(MAX_TOOL_ITERATIONS):
+        try:
+            turn = backend.complete(messages=history, tools=TOOLS)
+        except Exception:
+            logger.exception("Chat completion failed on every provider")
+            _save_message(
+                conversation_id,
+                document_id,
+                owner_id,
+                "assistant",
+                db,
+                content=MODEL_UNAVAILABLE_MESSAGE,
+            )
+            return result(MODEL_UNAVAILABLE_MESSAGE)
+
+        if turn.tool_calls:
+            for _name in _run_tool_turn(
+                turn, history, conversation_id, document_id, owner_id, db, sources_used
+            ):
+                pass
+            continue
+
+        history.append({"role": "assistant", "content": turn.content})
+        _save_message(
+            conversation_id, document_id, owner_id, "assistant", db, content=turn.content
+        )
+        return result(turn.content)
+
+    return result(MAX_ITERATIONS_MESSAGE)
 
 
 def ask_document_stream(
@@ -225,155 +278,47 @@ def ask_document_stream(
     conversation_id: uuid.UUID | None,
     db: Session,
 ):
-    if conversation_id is None:
-        conversation_id = uuid.uuid4()
-
-    document = db.query(Document).filter(Document.id == document_id).first()
-    if document is None:
-        raise ValueError("Document not found.")
-
-    history = _build_messages(conversation_id, db)
-    history.append({"role": "user", "content": question})
-    _save_message(
-        conversation_id, document_id, owner_id, "user", db, content=question
+    conversation_id, history = _start_question(
+        question, document_id, owner_id, conversation_id, db
     )
 
     yield {"type": "start", "conversation_id": str(conversation_id)}
 
     sources_used: list[str] = []
     backend = ChatBackend()
-    announced_provider = False
+    announced_provider: str | None = None
 
     for _ in range(MAX_TOOL_ITERATIONS):
+        turn: AssistantTurn | None = None
         try:
-            stream = backend.create(
-                messages=history,
-                tools=TOOLS,
-                stream=True,
-            )
+            for kind, value in backend.stream(messages=history, tools=TOOLS):
+                if kind == "provider":
+                    if value != announced_provider:
+                        announced_provider = value
+                        yield {"type": "provider", "name": value}
+                elif kind == "token":
+                    yield {"type": "token", "content": value}
+                elif kind == "turn":
+                    turn = value
         except Exception:
-            logger.exception("Streaming chat failed on OpenAI and Groq")
-            yield {
-                "type": "error",
-                "message": (
-                    "I couldn't reach the language model. Please try again in a moment."
-                ),
-            }
+            logger.exception("Streaming chat failed on every provider")
+            yield {"type": "error", "message": MODEL_UNAVAILABLE_MESSAGE}
             return
 
-        if not announced_provider:
-            yield {"type": "provider", "name": backend.provider}
-            announced_provider = True
+        if turn is None:
+            yield {"type": "error", "message": MODEL_UNAVAILABLE_MESSAGE}
+            return
 
-        content_accumulator = ""
-        tool_call_accumulators: dict[int, dict] = {}
-
-        for chunk in stream:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            if delta is None:
-                continue
-
-            if delta.content:
-                content_accumulator += delta.content
-                yield {"type": "token", "content": delta.content}
-
-            if delta.tool_calls:
-                for tc_delta in delta.tool_calls:
-                    idx = tc_delta.index if tc_delta.index is not None else 0
-                    if idx not in tool_call_accumulators:
-                        tool_call_accumulators[idx] = {
-                            "id": "",
-                            "name": "",
-                            "arguments": "",
-                        }
-                    if tc_delta.id:
-                        tool_call_accumulators[idx]["id"] = tc_delta.id
-                    if tc_delta.function:
-                        if tc_delta.function.name:
-                            tool_call_accumulators[idx]["name"] += (
-                                tc_delta.function.name
-                            )
-                        if tc_delta.function.arguments:
-                            tool_call_accumulators[idx]["arguments"] += (
-                                tc_delta.function.arguments
-                            )
-
-        if tool_call_accumulators:
-            assistant_tool_calls = [
-                {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {
-                        "name": tc["name"],
-                        "arguments": tc["arguments"],
-                    },
-                }
-                for tc in tool_call_accumulators.values()
-            ]
-
-            history.append(
-                {
-                    "role": "assistant",
-                    "content": content_accumulator or None,
-                    "tool_calls": assistant_tool_calls,
-                }
-            )
-            _save_message(
-                conversation_id,
-                document_id,
-                owner_id,
-                "assistant",
-                db,
-                content=content_accumulator or None,
-                tool_calls=assistant_tool_calls,
-            )
-
-            for tc in tool_call_accumulators.values():
-                yield {"type": "tool_call", "name": tc["name"]}
-
-                try:
-                    arguments = json.loads(tc["arguments"]) if tc["arguments"] else {}
-                except json.JSONDecodeError:
-                    arguments = {}
-
-                result = execute_tool_call(
-                    tool_name=tc["name"],
-                    tool_arguments=arguments,
-                    document_id=str(document_id),
-                    owner_id=str(owner_id),
-                    db=db,
-                )
-                if tc["name"] == "search_document":
-                    sources_used.append(result)
-
-                history.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": result,
-                    }
-                )
-                _save_message(
-                    conversation_id,
-                    document_id,
-                    owner_id,
-                    "tool",
-                    db,
-                    content=result,
-                    tool_call_id=tc["id"],
-                )
+        if turn.tool_calls:
+            for name in _run_tool_turn(
+                turn, history, conversation_id, document_id, owner_id, db, sources_used
+            ):
+                yield {"type": "tool_call", "name": name}
             continue
 
-        history.append({"role": "assistant", "content": content_accumulator})
+        history.append({"role": "assistant", "content": turn.content})
         _save_message(
-            conversation_id,
-            document_id,
-            owner_id,
-            "assistant",
-            db,
-            content=content_accumulator,
+            conversation_id, document_id, owner_id, "assistant", db, content=turn.content
         )
         yield {
             "type": "done",

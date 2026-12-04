@@ -34,9 +34,13 @@ pypdf==5.0.1
 tiktoken==0.8.0
 
 # =========================================
-# LLM + Embeddings (OpenAI)
+# LLM + Embeddings (OpenAI, Anthropic, Groq via the OpenAI client)
 # =========================================
 openai==1.51.0
+anthropic==2.17.0
+
+# Local CPU embeddings (EMBEDDING_PROVIDER=local); only loaded when used
+fastembed==0.9.1
 
 # =========================================
 # Vector database client

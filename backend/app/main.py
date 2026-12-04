@@ -47,7 +47,12 @@ app.include_router(chat.router)
 
 @app.get("/health", tags=["health"])
 def healthcheck():
-    return {"status": "ok", "environment": settings.ENVIRONMENT}
+    return {
+        "status": "ok",
+        "environment": settings.ENVIRONMENT,
+        "chat_providers": settings.chat_provider_order,
+        "embedding_provider": settings.EMBEDDING_PROVIDER,
+    }
 
 
 @app.get("/", tags=["health"])

@@ -25,7 +25,7 @@ services:
   # Qdrant - our vector database (stores document chunk embeddings)
   # -------------------------------------------------------------
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.20.3
     container_name: docchat_qdrant
     restart: unless-stopped
     ports:

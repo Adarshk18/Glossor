@@ -1,6 +1,6 @@
 from sqlalchemy.orm import Session
 from app.models import Document
-from app.services.embedding_service import embed_text
+from app.services.embedding_service import embed_query
 from app.services.qdrant_service import search_similar_chunks
 
 
@@ -58,7 +58,7 @@ TOOLS = [
 
 
 def execute_search_document(query: str, document_id: str, owner_id: str) -> str:
-    query_embedding = embed_text(query)
+    query_embedding = embed_query(query)
     results = search_similar_chunks(
         query_embedding=query_embedding,
         document_id=document_id,

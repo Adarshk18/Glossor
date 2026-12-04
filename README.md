@@ -10,16 +10,16 @@ A *gloss* is a note written in the margin of a manuscript to explain the text. A
 - **Backend** — FastAPI, SQLAlchemy, Alembic
 - **Postgres** — users, documents, chunks, chat history
 - **Qdrant** — vector search over document chunk embeddings
-- **OpenAI** — embeddings (`text-embedding-3-small`) and primary chat (`gpt-4o-mini`)
-- **Groq** — chat fallback (`llama-3.3-70b-versatile`) if OpenAI fails
+- **Chat** — OpenAI (`gpt-4o-mini`), Anthropic Claude (`claude-opus-5-5`) and Groq (`openai/gpt-oss-120b`), tried in the order set by `CHAT_PROVIDERS`; providers without a key are skipped, and if one fails mid-question the next one finishes it
+- **Embeddings** — OpenAI `text-embedding-3-small`, or a free local CPU model (`BAAI/bge-small-en-v1.5` via fastembed) with `EMBEDDING_PROVIDER=local`
 
 ## Prerequisites
 
 - Docker Desktop (Postgres + Qdrant)
 - Python 3.12
 - Node.js 20+
-- An OpenAI API key (required for embeddings + primary chat)
-- Optional: a Groq API key (chat fallback)
+- At least one chat key: Anthropic, OpenAI or Groq
+- For embeddings, either an OpenAI key with credits, or nothing at all with `EMBEDDING_PROVIDER=local`
 
 ## Run locally
 
@@ -38,12 +38,21 @@ cd backend
 python -m venv venv
 # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-copy .env.example .env   # then set OPENAI_API_KEY, SECRET_KEY, optional GROQ_API_KEY
+copy .env.example .env   # then set SECRET_KEY and your API keys (see below)
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-API docs: http://localhost:8000/docs
+API docs: http://localhost:8000/docs · Health (shows active providers): http://localhost:8000/health
+
+Key settings in `backend/.env`:
+
+| Setting | What it does |
+| --- | --- |
+| `CHAT_PROVIDERS` | Order to try chat providers, e.g. `anthropic,groq,openai` |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` | Leave a key empty to skip that provider |
+| `ANTHROPIC_CHAT_MODEL`, `ANTHROPIC_EFFORT` | Claude model (default `claude-opus-5-5`) and effort (`low` to `max`) |
+| `EMBEDDING_PROVIDER` | `openai` or `local`. `local` downloads ~130 MB to `backend/.cache` on first start. Each provider has its own Qdrant collection, so re-upload PDFs after switching |
 
 ### 3. Frontend
 
@@ -55,6 +64,14 @@ npm run dev
 ```
 
 Open http://localhost:3000 — sign up, upload a PDF, ask a question.
+
+## Tests
+
+```bash
+cd backend
+venv\Scripts\python -m pytest -q          # unit tests, no services or API keys needed
+venv\Scripts\python scripts\smoke_test.py  # end to end against the running API (makes real model calls)
+```
 
 ## How it works
 

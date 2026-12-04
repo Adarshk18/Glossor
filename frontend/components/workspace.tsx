@@ -20,6 +20,12 @@ import type {
   User,
 } from "@/lib/types";
 
+const PROVIDER_LABELS: Record<string, string> = {
+  anthropic: "Claude",
+  openai: "OpenAI",
+  groq: "Groq",
+};
+
 export function Workspace() {
   const router = useRouter();
   const [bootstrapping, setBootstrapping] = useState(true);
@@ -560,7 +566,7 @@ function ChatPane({
           </button>
           {provider ? (
             <span className="ml-2 text-[11px] uppercase tracking-wide text-[var(--ink-soft)]">
-              via {provider}
+              via {PROVIDER_LABELS[provider] ?? provider}
             </span>
           ) : null}
           {showHistory ? (

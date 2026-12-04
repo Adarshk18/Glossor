@@ -9,7 +9,7 @@ This is a four-piece deploy. Nothing here requires a credit card if you stay on 
 | Postgres | [Neon](https://neon.tech) Free | users, documents, chunks, chat |
 | Vectors | [Qdrant Cloud](https://cloud.qdrant.io) Free 1 GB | embeddings |
 
-OpenAI embeddings are **not** free. Groq’s free tier covers **chat fallback**. If OpenAI is down or rate-limited, chat still answers; **new PDF uploads still need OpenAI embeddings**.
+Chat can run on Anthropic (Claude), OpenAI or Groq, tried in `CHAT_PROVIDERS` order; if one fails, the next one answers. Embeddings come from OpenAI (paid) or a local CPU model (`EMBEDDING_PROVIDER=local`, free). The local model needs roughly 300 MB of RAM on top of the API, which is tight on Render's 512 MB free instance; use OpenAI embeddings there if the service runs out of memory.
 
 ---
 
@@ -42,11 +42,16 @@ You will paste this into Render as `DATABASE_URL`.
 ENVIRONMENT=production
 DATABASE_URL=postgresql://...neon...
 SECRET_KEY=<long random string, 32+ chars>
+CHAT_PROVIDERS=anthropic,groq,openai
+ANTHROPIC_API_KEY=sk-ant-...
+ANTHROPIC_CHAT_MODEL=claude-opus-5-5
+ANTHROPIC_EFFORT=medium
 OPENAI_API_KEY=sk-...
 OPENAI_CHAT_MODEL=gpt-4o-mini
 OPENAI_EMBEDDING_MODEL=text-embedding-3-small
 GROQ_API_KEY=gsk-...
-GROQ_CHAT_MODEL=llama-3.3-70b-versatile
+GROQ_CHAT_MODEL=openai/gpt-oss-120b
+EMBEDDING_PROVIDER=openai
 QDRANT_URL=https://xxxxx.cloud.qdrant.io
 QDRANT_API_KEY=...
 QDRANT_COLLECTION_NAME=document_chunks
@@ -106,7 +111,8 @@ If the first API call hangs ~50s, Render was asleep. Reload once.
 
 | Cost | Why |
 | --- | --- |
-| OpenAI embeddings + default chat | Ingestion and primary LLM |
+| Anthropic / OpenAI chat | Whichever is first in `CHAT_PROVIDERS` |
+| OpenAI embeddings | Only with `EMBEDDING_PROVIDER=openai`; `local` is free |
 | Groq | Free tier is usually enough for fallback chat |
 | Render/Vercel/Neon/Qdrant | Free if you accept sleep + size limits |
 
