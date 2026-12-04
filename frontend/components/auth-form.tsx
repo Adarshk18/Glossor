@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useState } from "react";
 
-import { api } from "@/lib/api";
+import { api, friendlyMessage } from "@/lib/api";
 import { setToken } from "@/lib/auth";
 
 type Mode = "login" | "signup";
@@ -29,7 +29,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
       setToken(token.access_token);
       router.replace("/");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong.");
+      setError(friendlyMessage(err));
     } finally {
       setPending(false);
     }

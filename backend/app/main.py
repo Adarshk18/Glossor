@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
+from app.core.errors import install_error_handlers
 from app.routers import auth, documents, chat
 
 
@@ -10,6 +11,10 @@ app = FastAPI(
     description="Upload documents and chat with them",
     version="0.1.0",
 )
+
+# Plain-language error messages. Installed before CORSMiddleware so the
+# catch-all for unexpected errors runs inside CORS.
+install_error_handlers(app)
 
 origins = [
     origin.strip()

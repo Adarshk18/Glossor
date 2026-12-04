@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import {
   FormEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -11,7 +12,14 @@ import {
 } from "react";
 
 import { Mark } from "@/components/auth-form";
-import { api, streamChat } from "@/lib/api";
+import {
+  ApiError,
+  MESSAGES,
+  api,
+  friendlyMessage,
+  isAbort,
+  streamChat,
+} from "@/lib/api";
 import { clearToken, getToken } from "@/lib/auth";
 import type {
   ConversationSummary,
@@ -19,6 +27,20 @@ import type {
   UiMessage,
   User,
 } from "@/lib/types";
+
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+/** Why this file can't be uploaded, in plain words, or null if it can. */
+function uploadProblem(file: File): string | null {
+  if (!file.name.toLowerCase().endsWith(".pdf")) {
+    return "Only PDF files can be uploaded.";
+  }
+  if (file.size === 0) return "That file is empty. Please choose another PDF.";
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return "That file is larger than 20 MB. Please choose a smaller PDF.";
+  }
+  return null;
+}
 
 export function Workspace() {
   const router = useRouter();
@@ -60,7 +82,9 @@ export function Workspace() {
           router.replace("/login");
           return;
         }
-        setLoadError(err instanceof Error ? err.message : "Failed to load.");
+        setLoadError(
+          friendlyMessage(err, "We couldn't load your documents. Please try again."),
+        );
       } finally {
         if (!cancelled) setBootstrapping(false);
       }
@@ -90,9 +114,8 @@ export function Workspace() {
   }, [documents, refreshDocuments]);
 
   async function onUpload(file: File) {
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
-      throw new Error("Only PDF files are allowed.");
-    }
+    const problem = uploadProblem(file);
+    if (problem) throw new ApiError(problem, 0);
     const created = await api.uploadDocument(file);
     setDocuments((prev) => [created, ...prev]);
     setSelectedId(created.id);
@@ -126,11 +149,15 @@ export function Workspace() {
     return (
       <div className="grid min-h-full place-items-center px-4">
         <div className="max-w-md rounded-2xl border border-[var(--line)] bg-[var(--paper-raised)] p-6 text-center">
-          <p className="font-medium">Couldn’t reach the Glossor API</p>
+          <p className="font-medium">Couldn’t open your library</p>
           <p className="mt-2 text-sm text-[var(--ink-soft)]">{loadError}</p>
-          <p className="mt-3 text-sm text-[var(--ink-soft)]">
-            Make sure Postgres and the FastAPI server are running.
-          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-4 rounded-xl bg-[var(--ink)] px-4 py-2 text-sm text-[var(--paper)]"
+          >
+            Try again
+          </button>
         </div>
       </div>
     );
@@ -229,7 +256,9 @@ export function Workspace() {
             </h1>
             <p className="text-xs text-[var(--ink-soft)]">
               {selected
-                ? "Grounded in this document"
+                ? selected.page_count
+                  ? `${selected.page_count} ${selected.page_count === 1 ? "page" : "pages"} · answers cite their pages`
+                  : "Answers cite the pages they use"
                 : "Upload a PDF, then ask a question"}
             </p>
           </div>
@@ -252,12 +281,10 @@ function UploadControl({ onUpload }: { onUpload: (file: File) => Promise<void> }
 
   async function handleFile(file: File | undefined) {
     if (!file) return;
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
-      setError("Only PDF files are allowed.");
-      return;
-    }
-    if (file.size > 20 * 1024 * 1024) {
-      setError("File must be 20MB or smaller.");
+    const problem = uploadProblem(file);
+    if (problem) {
+      setError(problem);
+      if (inputRef.current) inputRef.current.value = "";
       return;
     }
     setError(null);
@@ -265,7 +292,7 @@ function UploadControl({ onUpload }: { onUpload: (file: File) => Promise<void> }
     try {
       await onUpload(file);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed.");
+      setError(friendlyMessage(err, "The upload didn't work. Please try again."));
     } finally {
       setBusy(false);
       if (inputRef.current) inputRef.current.value = "";
@@ -298,6 +325,21 @@ function UploadControl({ onUpload }: { onUpload: (file: File) => Promise<void> }
 
 function EmptyLibrary({ onUpload }: { onUpload: (file: File) => Promise<void> }) {
   const [dragging, setDragging] = useState(false);
+  const [dropError, setDropError] = useState<string | null>(null);
+
+  async function dropFile(file: File) {
+    const problem = uploadProblem(file);
+    if (problem) {
+      setDropError(problem);
+      return;
+    }
+    setDropError(null);
+    try {
+      await onUpload(file);
+    } catch (err) {
+      setDropError(friendlyMessage(err, "The upload didn't work. Please try again."));
+    }
+  }
 
   return (
     <div className="flex flex-1 items-center justify-center p-6">
@@ -311,7 +353,7 @@ function EmptyLibrary({ onUpload }: { onUpload: (file: File) => Promise<void> })
           e.preventDefault();
           setDragging(false);
           const file = e.dataTransfer.files[0];
-          if (file) void onUpload(file).catch(() => undefined);
+          if (file) void dropFile(file);
         }}
         className={`w-full max-w-lg rounded-3xl border-2 border-dashed p-10 text-center transition ${
           dragging
@@ -324,12 +366,38 @@ function EmptyLibrary({ onUpload }: { onUpload: (file: File) => Promise<void> })
           Claude reads the whole file, pages and pictures included, and
           answers your questions with the pages it used.
         </p>
+        {dropError ? (
+          <p className="mt-4 text-sm text-[var(--bad)]">{dropError}</p>
+        ) : null}
         <div className="mx-auto mt-6 max-w-[220px]">
           <UploadControl onUpload={onUpload} />
         </div>
       </div>
     </div>
   );
+}
+
+type TagTarget = {
+  serverId: string;
+  role: UiMessage["role"];
+  content: string;
+};
+
+type Ask = {
+  text: string;
+  /** Edit and resend: this question and everything after it are replaced. */
+  replaceFrom?: UiMessage;
+  replyToId?: string;
+};
+
+function snippet(text: string, max = 120) {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function fitHeight(el: HTMLTextAreaElement) {
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
 }
 
 function ChatPane({
@@ -347,8 +415,16 @@ function ChatPane({
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [replyTo, setReplyTo] = useState<TagTarget | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  // Bumped whenever the chat on screen changes (New chat, opening a saved
+  // thread). Replies that arrive later for the previous chat are dropped,
+  // so they can't refill a chat the user has just cleared.
+  const viewRef = useRef(0);
 
   const ready = document.status === "completed";
 
@@ -362,6 +438,19 @@ function ChatPane({
   }, [document.id]);
 
   useEffect(() => {
+    let cancelled = false;
+    api
+      .listConversations(document.id)
+      .then((data) => {
+        if (!cancelled) setConversations(data.conversations);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [document.id]);
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
@@ -371,131 +460,226 @@ function ChatPane({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  async function openConversation(id: string) {
-    const history = await api.getHistory(document.id, id);
-    setConversationId(id);
-    setMessages(
-      history.messages
-        .filter((m) => m.content)
-        .map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content ?? "",
-        })),
-    );
+  const title = useMemo(() => {
+    const first = messages.find((m) => m.role === "user")?.content;
+    if (first) return snippet(first, 60);
+    if (conversationId) return "Opening conversation…";
+    return "New chat";
+  }, [messages, conversationId]);
+
+  function patch(id: string, change: (m: UiMessage) => UiMessage) {
+    setMessages((prev) => prev.map((m) => (m.id === id ? change(m) : m)));
+  }
+
+  function resetView() {
+    viewRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
+    setError(null);
+    setReplyTo(null);
+    setEditingId(null);
     setShowHistory(false);
   }
 
   function startNewChat() {
-    abortRef.current?.abort();
+    resetView();
     setConversationId(null);
     setMessages([]);
-    setError(null);
-    setShowHistory(false);
+    setQuestion("");
+    if (inputRef.current) inputRef.current.style.height = "";
+    inputRef.current?.focus();
   }
 
-  async function onSubmit(event: FormEvent) {
-    event.preventDefault();
-    const text = question.trim();
-    if (!text || streaming || !ready) return;
+  async function openConversation(id: string) {
+    resetView();
+    const view = viewRef.current;
+    setConversationId(id);
+    setMessages([]);
+    try {
+      const history = await api.getHistory(document.id, id);
+      if (viewRef.current !== view) return;
+      setMessages(
+        history.messages
+          .filter((m) => m.content)
+          .map((m) => ({
+            id: m.id,
+            serverId: m.id,
+            role: m.role,
+            content: m.content ?? "",
+            replyToId: m.reply_to_id ?? undefined,
+            sources: m.sources ?? undefined,
+          })),
+      );
+    } catch (err) {
+      if (viewRef.current !== view) return;
+      setError(friendlyMessage(err, "We couldn't open that conversation. Please try again."));
+    }
+  }
 
-    setQuestion("");
+  async function removeConversation(id: string) {
+    if (!window.confirm("Delete this conversation? This cannot be undone.")) return;
+    try {
+      await api.deleteConversation(document.id, id);
+      setConversations((prev) => prev.filter((c) => c.conversation_id !== id));
+      if (id === conversationId) startNewChat();
+    } catch (err) {
+      setError(friendlyMessage(err, "We couldn't delete that conversation. Please try again."));
+    }
+  }
+
+  async function ask({ text, replaceFrom, replyToId }: Ask) {
+    if (!text.trim() || streaming || !ready) return;
+
+    const view = viewRef.current;
     setError(null);
-    const userMsg: UiMessage = {
-      id: crypto.randomUUID(),
-      role: "user",
-      content: text,
-    };
+    setEditingId(null);
+    const userId = crypto.randomUUID();
     const assistantId = crypto.randomUUID();
-    setMessages((prev) => [
-      ...prev,
-      userMsg,
-      {
-        id: assistantId,
-        role: "assistant",
-        content: "",
-        streaming: true,
-      },
-    ]);
+    setMessages((prev) => {
+      const cut = replaceFrom ? prev.findIndex((m) => m.id === replaceFrom.id) : -1;
+      const kept = cut >= 0 ? prev.slice(0, cut) : prev;
+      return [
+        ...kept,
+        { id: userId, role: "user", content: text, replyToId },
+        { id: assistantId, role: "assistant", content: "", streaming: true },
+      ];
+    });
     setStreaming(true);
 
     const controller = new AbortController();
     abortRef.current = controller;
+    // Set once the server says the answer is over (done or error).
+    let finished = false;
 
     try {
       await streamChat(
         document.id,
-        text,
-        conversationId,
+        {
+          question: text,
+          conversationId,
+          editMessageId: replaceFrom?.serverId,
+          replyToMessageId: replyToId,
+        },
         (event) => {
+          if (viewRef.current !== view) return;
           if (event.type === "start") {
             setConversationId(event.conversation_id);
+            patch(userId, (m) => ({ ...m, serverId: event.user_message_id }));
           } else if (event.type === "status") {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, status: event.message } : m,
-              ),
-            );
+            patch(assistantId, (m) => ({ ...m, status: event.message }));
           } else if (event.type === "token") {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? { ...m, content: m.content + event.content, status: undefined }
-                  : m,
-              ),
-            );
+            patch(assistantId, (m) => ({
+              ...m,
+              content: m.content + event.content,
+              status: undefined,
+            }));
           } else if (event.type === "done") {
+            finished = true;
             setConversationId(event.conversation_id);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? {
-                      ...m,
-                      streaming: false,
-                      status: undefined,
-                      sources: event.sources,
-                      content:
-                        m.content ||
-                        (event.error
-                          ? event.error
-                          : "I didn't return a text answer."),
-                    }
-                  : m,
-              ),
-            );
+            patch(assistantId, (m) => ({
+              ...m,
+              serverId: event.assistant_message_id ?? undefined,
+              streaming: false,
+              status: undefined,
+              sources: event.sources,
+              content:
+                m.content ||
+                event.error ||
+                "Claude didn't write an answer this time. Please try again.",
+            }));
             void loadConversations();
           } else if (event.type === "error") {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? {
-                      ...m,
-                      streaming: false,
-                      status: undefined,
-                      content: event.message,
-                    }
-                  : m,
-              ),
-            );
+            finished = true;
+            patch(assistantId, (m) => ({
+              ...m,
+              streaming: false,
+              status: undefined,
+              content: event.message,
+            }));
           }
         },
         controller.signal,
       );
+      if (!finished && viewRef.current === view) {
+        // The stream closed without saying the answer was over.
+        patch(assistantId, (m) => ({
+          ...m,
+          streaming: false,
+          status: undefined,
+          stopped: Boolean(m.content),
+          content: m.content || MESSAGES.dropped,
+        }));
+      }
     } catch (err) {
-      if ((err as { name?: string }).name === "AbortError") return;
-      const message = err instanceof Error ? err.message : "Chat failed.";
-      setError(message);
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === assistantId
-            ? { ...m, streaming: false, content: m.content || message }
-            : m,
-        ),
-      );
+      if (viewRef.current !== view) return;
+      if (isAbort(err)) {
+        patch(assistantId, (m) => ({
+          ...m,
+          streaming: false,
+          status: undefined,
+          stopped: true,
+        }));
+        return;
+      }
+      const message = friendlyMessage(err);
+      patch(assistantId, (m) => ({
+        ...m,
+        streaming: false,
+        status: undefined,
+        content: m.content || message,
+      }));
     } finally {
-      setStreaming(false);
-      abortRef.current = null;
+      // Only the request still on screen may end the busy state.
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setStreaming(false);
+      }
     }
+  }
+
+  function onSubmit(event: FormEvent) {
+    event.preventDefault();
+    const text = question.trim();
+    if (!text || streaming || !ready) return;
+    setQuestion("");
+    if (inputRef.current) inputRef.current.style.height = "";
+    const tag = replyTo;
+    setReplyTo(null);
+    void ask({ text, replyToId: tag?.serverId });
+  }
+
+  function stop() {
+    abortRef.current?.abort();
+  }
+
+  function tag(message: UiMessage) {
+    if (!message.serverId) return;
+    setReplyTo({
+      serverId: message.serverId,
+      role: message.role,
+      content: message.content,
+    });
+    inputRef.current?.focus();
+  }
+
+  function retry(answer: UiMessage) {
+    const index = messages.findIndex((m) => m.id === answer.id);
+    const asked = messages[index - 1];
+    if (asked?.role !== "user" || !asked.serverId) return;
+    void ask({ text: asked.content, replaceFrom: asked, replyToId: asked.replyToId });
+  }
+
+  function jumpTo(serverId: string) {
+    const target = messages.find((m) => m.serverId === serverId);
+    if (!target) return;
+    window.document
+      .getElementById(`msg-${target.id}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightId(target.id);
+    window.setTimeout(() => {
+      setHighlightId((current) => (current === target.id ? null : current));
+    }, 1600);
   }
 
   async function handleDelete() {
@@ -506,7 +690,7 @@ function ChatPane({
     try {
       await onDelete(document.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not delete.");
+      setError(friendlyMessage(err, "We couldn't delete this document. Please try again."));
       setDeleting(false);
     }
   }
@@ -524,44 +708,55 @@ function ChatPane({
     return (
       <CenteredNote
         title="This file couldn’t be processed"
-        body={document.error_message || "An unknown error occurred."}
+        body={
+          document.error_message ||
+          "Something went wrong while reading this PDF. Please delete it and upload it again."
+        }
         actionLabel={deleting ? "Deleting…" : "Delete file"}
         onAction={handleDelete}
       />
     );
   }
 
+  const lastIndex = messages.length - 1;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-4 py-2 md:px-6">
-        <div className="relative">
+        <div className="relative flex min-w-0 items-center gap-2">
           <button
             type="button"
             onClick={() => {
               setShowHistory((v) => !v);
               void loadConversations();
             }}
-            className="rounded-lg px-2 py-1 text-sm text-[var(--ink-soft)] hover:bg-black/5"
+            className="shrink-0 rounded-lg px-2 py-1 text-sm text-[var(--ink-soft)] hover:bg-black/5"
           >
             History
             {conversations.length ? ` (${conversations.length})` : ""}
           </button>
+          <span className="truncate text-sm font-medium" title={title}>
+            {title}
+          </span>
           {showHistory ? (
-            <div className="absolute left-0 z-10 mt-1 w-72 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--paper-raised)] shadow-lg">
+            <div className="absolute left-0 top-full z-10 mt-1 w-80 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--paper-raised)] shadow-lg">
               {conversations.length === 0 ? (
                 <p className="px-3 py-3 text-sm text-[var(--ink-soft)]">
                   No previous threads on this file.
                 </p>
               ) : (
-                <ul className="max-h-64 overflow-y-auto scrollbar-thin">
+                <ul className="max-h-72 overflow-y-auto scrollbar-thin">
                   {conversations.map((c) => (
-                    <li key={c.conversation_id}>
+                    <li
+                      key={c.conversation_id}
+                      className={`flex items-start gap-1 hover:bg-black/5 ${
+                        c.conversation_id === conversationId ? "bg-black/5" : ""
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={() => void openConversation(c.conversation_id)}
-                        className={`block w-full px-3 py-2 text-left text-sm hover:bg-black/5 ${
-                          c.conversation_id === conversationId ? "bg-black/5" : ""
-                        }`}
+                        className="block min-w-0 flex-1 px-3 py-2 text-left text-sm"
                       >
                         <span className="line-clamp-2">
                           {c.preview || "Conversation"}
@@ -570,6 +765,15 @@ function ChatPane({
                           {new Date(c.last_message_at).toLocaleString()}
                         </span>
                       </button>
+                      <button
+                        type="button"
+                        aria-label="Delete conversation"
+                        title="Delete conversation"
+                        onClick={() => void removeConversation(c.conversation_id)}
+                        className="m-1.5 rounded-md px-1.5 text-base leading-6 text-[var(--ink-soft)] hover:bg-[var(--bad-soft)] hover:text-[var(--bad)]"
+                      >
+                        ×
+                      </button>
                     </li>
                   ))}
                 </ul>
@@ -577,13 +781,13 @@ function ChatPane({
             </div>
           ) : null}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             onClick={startNewChat}
-            className="rounded-lg px-2 py-1 text-sm text-[var(--ink-soft)] hover:bg-black/5"
+            className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-sm hover:bg-black/5"
           >
-            New chat
+            + New chat
           </button>
           <button
             type="button"
@@ -603,7 +807,8 @@ function ChatPane({
               <p className="font-medium">Ask this document anything</p>
               <p className="mt-1 text-sm text-[var(--ink-soft)]">
                 Claude reads the whole file for every answer and cites the
-                pages it used.
+                pages it used. Hover over a message to edit, tag, copy or
+                retry it.
               </p>
               <div className="mt-4 flex flex-wrap gap-2">
                 {[
@@ -614,7 +819,8 @@ function ChatPane({
                   <button
                     key={hint}
                     type="button"
-                    onClick={() => setQuestion(hint)}
+                    disabled={streaming}
+                    onClick={() => void ask({ text: hint })}
                     className="rounded-full border border-[var(--line)] bg-white px-3 py-1.5 text-xs hover:border-[var(--ink)]"
                   >
                     {hint}
@@ -623,8 +829,32 @@ function ChatPane({
               </div>
             </div>
           ) : (
-            messages.map((message) => (
-              <MessageBubble key={message.id} message={message} />
+            messages.map((message, index) => (
+              <MessageBubble
+                key={message.id}
+                message={message}
+                tagged={
+                  message.replyToId
+                    ? messages.find((m) => m.serverId === message.replyToId)
+                    : undefined
+                }
+                busy={streaming}
+                editing={editingId === message.id}
+                highlighted={highlightId === message.id}
+                canRetry={
+                  message.role === "assistant" &&
+                  index === lastIndex &&
+                  Boolean(messages[index - 1]?.serverId)
+                }
+                onEdit={() => setEditingId(message.id)}
+                onCancelEdit={() => setEditingId(null)}
+                onSubmitEdit={(text) =>
+                  void ask({ text, replaceFrom: message, replyToId: message.replyToId })
+                }
+                onTag={() => tag(message)}
+                onRetry={() => retry(message)}
+                onJump={jumpTo}
+              />
             ))
           )}
           <div ref={bottomRef} />
@@ -639,31 +869,66 @@ function ChatPane({
           {error ? (
             <p className="mb-2 text-sm text-[var(--bad)]">{error}</p>
           ) : null}
+          {replyTo ? (
+            <div className="mb-2 flex items-center gap-2 rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-3 py-2 text-xs">
+              <span className="shrink-0 font-semibold">
+                {replyTo.role === "assistant" ? "Tagged Claude’s answer" : "Tagged your question"}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-[var(--ink-soft)]">
+                “{snippet(replyTo.content, 140)}”
+              </span>
+              <button
+                type="button"
+                aria-label="Remove tag"
+                onClick={() => setReplyTo(null)}
+                className="rounded-md px-1.5 text-base leading-5 hover:bg-black/10"
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
           <div className="flex items-end gap-2 rounded-2xl border border-[var(--line)] bg-white p-2 shadow-sm focus-within:border-[var(--ink)]">
             <textarea
+              ref={inputRef}
               rows={1}
               value={question}
-              disabled={streaming}
-              onChange={(e) => setQuestion(e.target.value)}
+              onChange={(e) => {
+                setQuestion(e.target.value);
+                fitHeight(e.currentTarget);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   e.currentTarget.form?.requestSubmit();
+                } else if (e.key === "Escape") {
+                  setReplyTo(null);
                 }
               }}
-              placeholder="Ask a question…"
-              className="max-h-36 min-h-[44px] flex-1 bg-transparent px-2 py-2 text-sm outline-none"
+              placeholder={
+                replyTo ? "Ask about the tagged message…" : "Ask a question…"
+              }
+              className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent px-2 py-2 text-sm outline-none"
             />
-            <button
-              type="submit"
-              disabled={streaming || !question.trim()}
-              className="rounded-xl bg-[var(--ink)] px-4 py-2 text-sm font-medium text-[var(--paper)] disabled:opacity-40"
-            >
-              {streaming ? "…" : "Send"}
-            </button>
+            {streaming ? (
+              <button
+                type="button"
+                onClick={stop}
+                className="rounded-xl border border-[var(--ink)] px-4 py-2 text-sm font-medium"
+              >
+                Stop
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!question.trim()}
+                className="rounded-xl bg-[var(--ink)] px-4 py-2 text-sm font-medium text-[var(--paper)] disabled:opacity-40"
+              >
+                Send
+              </button>
+            )}
           </div>
           <p className="mt-1.5 text-[11px] text-[var(--ink-soft)]">
-            Enter to send · Shift+Enter for a new line
+            Enter to send · Shift+Enter for a new line · Esc removes a tag
           </p>
         </div>
       </form>
@@ -671,20 +936,156 @@ function ChatPane({
   );
 }
 
-function MessageBubble({ message }: { message: UiMessage }) {
-  const isUser = message.role === "user";
-  const [showSources, setShowSources] = useState(false);
+function ActionButton({
+  children,
+  onClick,
+  disabled,
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="rounded-md px-1.5 py-0.5 hover:bg-black/5 hover:text-[var(--ink)] disabled:pointer-events-none disabled:opacity-40"
+    >
+      {children}
+    </button>
+  );
+}
+
+function EditBox({
+  initial,
+  onCancel,
+  onSubmit,
+}: {
+  initial: string;
+  onCancel: () => void;
+  onSubmit: (text: string) => void;
+}) {
+  const [text, setText] = useState(initial);
+  const boxRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []);
 
   return (
-    <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (text.trim()) onSubmit(text.trim());
+      }}
+      className="space-y-2"
+    >
+      <textarea
+        ref={boxRef}
+        value={text}
+        rows={3}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onCancel();
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            e.currentTarget.form?.requestSubmit();
+          }
+        }}
+        className="w-full min-w-[260px] resize-y rounded-lg bg-white/10 p-2 text-sm outline-none ring-1 ring-white/30 focus:ring-white/70"
+      />
+      <div className="flex items-center justify-end gap-2 text-xs">
+        <span className="mr-auto opacity-70">Replaces this question and everything after it</span>
+        <button type="button" onClick={onCancel} className="rounded-md px-2 py-1 hover:bg-white/10">
+          Cancel
+        </button>
+        <button
+          type="submit"
+          disabled={!text.trim()}
+          className="rounded-md bg-[var(--paper)] px-2.5 py-1 font-medium text-[var(--ink)] disabled:opacity-50"
+        >
+          Save &amp; send
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function MessageBubble({
+  message,
+  tagged,
+  busy,
+  editing,
+  highlighted,
+  canRetry,
+  onEdit,
+  onCancelEdit,
+  onSubmitEdit,
+  onTag,
+  onRetry,
+  onJump,
+}: {
+  message: UiMessage;
+  tagged?: UiMessage;
+  busy: boolean;
+  editing: boolean;
+  highlighted: boolean;
+  canRetry: boolean;
+  onEdit: () => void;
+  onCancelEdit: () => void;
+  onSubmitEdit: (text: string) => void;
+  onTag: () => void;
+  onRetry: () => void;
+  onJump: (serverId: string) => void;
+}) {
+  const isUser = message.role === "user";
+  const [showSources, setShowSources] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const idle = !busy && !message.streaming;
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // clipboard blocked: nothing to do
+    }
+  }
+
+  return (
+    <div
+      id={`msg-${message.id}`}
+      className={`group flex flex-col ${isUser ? "items-end" : "items-start"}`}
+    >
       <div
-        className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-6 ${
+        className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-6 transition-shadow ${
           isUser
             ? "bg-[var(--ink)] text-[var(--paper)]"
             : "border border-[var(--line)] bg-[var(--paper-raised)]"
-        }`}
+        } ${highlighted ? "ring-2 ring-[var(--accent)] ring-offset-2" : ""}`}
       >
-        {message.status && !message.content ? (
+        {tagged?.serverId ? (
+          <button
+            type="button"
+            onClick={() => onJump(tagged.serverId as string)}
+            className="mb-2 block w-full border-l-2 border-white/40 pl-2 text-left text-xs opacity-75 hover:opacity-100"
+            title="Show the tagged message"
+          >
+            <span className="font-semibold">
+              {tagged.role === "assistant" ? "Claude’s answer" : "Your question"}
+            </span>{" "}
+            “{snippet(tagged.content, 100)}”
+          </button>
+        ) : null}
+
+        {editing ? (
+          <EditBox initial={message.content} onCancel={onCancelEdit} onSubmit={onSubmitEdit} />
+        ) : message.status && !message.content ? (
           <p className="animate-pulse text-[var(--ink-soft)]">{message.status}</p>
         ) : (
           <p className="whitespace-pre-wrap">{message.content}</p>
@@ -692,6 +1093,10 @@ function MessageBubble({ message }: { message: UiMessage }) {
         {message.streaming && message.content ? (
           <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-current align-middle" />
         ) : null}
+        {message.stopped ? (
+          <p className="mt-1 text-xs text-[var(--ink-soft)]">Stopped</p>
+        ) : null}
+
         {message.sources && message.sources.length > 0 ? (
           <div className="mt-3 border-t border-[var(--line)] pt-2">
             <button
@@ -703,19 +1108,48 @@ function MessageBubble({ message }: { message: UiMessage }) {
             </button>
             {showSources ? (
               <div className="mt-2 space-y-2">
-                {message.sources.map((source, index) => (
-                  <pre
-                    key={index}
-                    className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-black/5 p-2 font-sans text-[11px] leading-5 text-[var(--ink-soft)]"
-                  >
-                    {source}
-                  </pre>
-                ))}
+                {message.sources.map((source, index) => {
+                  const split = source.indexOf(": ");
+                  const label = split > 0 ? source.slice(0, split) : source;
+                  const passage = split > 0 ? source.slice(split + 2) : "";
+                  return (
+                    <div
+                      key={index}
+                      className="rounded-lg bg-black/5 p-2 text-[11px] leading-5 text-[var(--ink-soft)]"
+                    >
+                      <p className="font-semibold text-[var(--ink)]">{label}</p>
+                      {passage ? (
+                        <p className="mt-0.5 max-h-32 overflow-y-auto whitespace-pre-wrap">
+                          {passage}
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })}
               </div>
             ) : null}
           </div>
         ) : null}
       </div>
+
+      {!editing && !message.streaming && message.content ? (
+        <div className="mt-1 flex gap-0.5 px-1 text-[11px] text-[var(--ink-soft)] transition-opacity md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100">
+          {isUser ? (
+            <ActionButton disabled={!idle || !message.serverId} onClick={onEdit}>
+              Edit
+            </ActionButton>
+          ) : null}
+          <ActionButton disabled={!idle || !message.serverId} onClick={onTag}>
+            Tag
+          </ActionButton>
+          <ActionButton onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</ActionButton>
+          {canRetry ? (
+            <ActionButton disabled={!idle} onClick={onRetry}>
+              Retry
+            </ActionButton>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

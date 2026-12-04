@@ -15,6 +15,7 @@ import secrets
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import httpx
@@ -80,12 +81,12 @@ def wait_for(client, doc_id):
     return status
 
 
-def stream_chat(client, doc_id, question, conversation_id=None):
+def stream_chat(client, doc_id, question, conversation_id=None, **extra):
     events = []
     with client.stream(
         "POST",
         f"/chat/{doc_id}/stream",
-        json={"question": question, "conversation_id": conversation_id},
+        json={"question": question, "conversation_id": conversation_id, **extra},
         timeout=300,
     ) as r:
         assert r.status_code == 200, r.read()
@@ -175,6 +176,49 @@ def main() -> int:
     r = client.get(f"/chat/{doc_id}/history/{conv_id}")
     msgs = r.json()["messages"]
     check("history has 2 Q + 2 A", [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"], [m["role"] for m in msgs])
+    check("sources saved with the answer", bool(msgs[1].get("sources")), msgs[1].get("sources"))
+    first_answer, second_question = msgs[1], msgs[2]
+
+    # Tag Claude's first answer and ask about it.
+    t0 = time.time()
+    events, answer = stream_chat(
+        client, doc_id, "Write the amount from this answer out in words.", conv_id,
+        reply_to_message_id=first_answer["id"],
+    )
+    start = next((e for e in events if e["type"] == "start"), {})
+    print(f"  tagged question in {time.time() - t0:.1f}s: {answer[:200]!r}")
+    check("tagged answer uses the tagged message", "five hundred" in answer.lower(), answer[:80])
+    msgs = client.get(f"/chat/{doc_id}/history/{conv_id}").json()["messages"]
+    tagged = next((m for m in msgs if m["id"] == start.get("user_message_id")), {})
+    check("tag saved on the question", tagged.get("reply_to_id") == first_answer["id"], tagged.get("reply_to_id"))
+    check("done event names the saved answer", bool(events[-1].get("assistant_message_id")))
+
+    r = client.post(
+        f"/chat/{doc_id}/stream",
+        json={"question": "Q", "conversation_id": conv_id, "reply_to_message_id": str(uuid.uuid4())},
+    )
+    check("tag outside the conversation refused", r.status_code == 400, r.status_code)
+
+    # Edit the second question: it and everything after it are replaced.
+    t0 = time.time()
+    events, answer = stream_chat(
+        client, doc_id, "What is the invoice number?", conv_id,
+        edit_message_id=second_question["id"],
+    )
+    print(f"  edited question in {time.time() - t0:.1f}s: {answer[:200]!r}")
+    check("edited question answered", "INV-20931" in answer, answer[:80])
+    msgs = client.get(f"/chat/{doc_id}/history/{conv_id}").json()["messages"]
+    check(
+        "edit replaced the rest of the conversation",
+        [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
+        and msgs[2]["content"] == "What is the invoice number?",
+        [(m["role"], (m["content"] or "")[:30]) for m in msgs],
+    )
+
+    r = client.delete(f"/chat/{doc_id}/conversations/{conv_id}")
+    check("delete conversation", r.status_code == 204, r.status_code)
+    r = client.get(f"/chat/{doc_id}/conversations")
+    check("conversation gone from the list", len(r.json()["conversations"]) == 1, len(r.json()["conversations"]))
 
     r = client.delete(f"/documents/{doc_id}")
     check("delete document", r.status_code == 204, r.status_code)

@@ -12,6 +12,18 @@ export const API_URL = (
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
 ).replace(/\/$/, "");
 
+/** Messages for problems the API itself can't describe. */
+export const MESSAGES = {
+  offline:
+    "Can't reach Glossor right now. Check your internet connection and try again.",
+  server: "Something went wrong on our side. Please try again in a moment.",
+  generic: "Something went wrong. Please try again.",
+  session: "Your session has ended. Please log in again.",
+  dropped:
+    "The connection dropped before the answer finished. Please try again.",
+} as const;
+
+/** An error whose message is written for the person using the app. */
 export class ApiError extends Error {
   status: number;
 
@@ -22,18 +34,48 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The message to show for any error: an ApiError's own (always written for
+ * people), otherwise the fallback. Raw JavaScript errors ("Failed to fetch",
+ * "Cannot read properties of undefined") are never shown.
+ */
+export function friendlyMessage(err: unknown, fallback: string = MESSAGES.generic): string {
+  return err instanceof ApiError && err.message ? err.message : fallback;
+}
+
+export function isAbort(err: unknown): boolean {
+  return (err as { name?: string } | null)?.name === "AbortError";
+}
+
+function messageForStatus(status: number): string {
+  if (status === 401) return MESSAGES.session;
+  if (status === 404) return "We couldn't find that. It may have been deleted.";
+  if (status === 413) return "That file is too large. Please upload a PDF of 20 MB or less.";
+  if (status === 429) return "Too many requests at once. Please wait a moment and try again.";
+  if (status >= 500) return MESSAGES.server;
+  return MESSAGES.generic;
+}
+
 async function readError(res: Response): Promise<string> {
+  // The API sends {"detail": "<a sentence for the user>"}. Anything else
+  // (a proxy's HTML error page, an empty body) gets a sentence by status.
   try {
     const data = (await res.json()) as { detail?: unknown };
-    if (typeof data.detail === "string") return data.detail;
-    if (Array.isArray(data.detail)) {
-      const first = data.detail[0] as { msg?: string } | undefined;
-      if (first?.msg) return first.msg;
-    }
+    if (typeof data.detail === "string" && data.detail.trim()) return data.detail;
   } catch {
-    // ignore parse failures
+    // not JSON
   }
-  return res.statusText || "Request failed";
+  return messageForStatus(res.status);
+}
+
+/** fetch, with a network failure turned into a plain message. */
+async function send(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (isAbort(err)) throw err;
+    throw new ApiError(MESSAGES.offline, 0);
+  }
 }
 
 type RequestOptions = RequestInit & { auth?: boolean };
@@ -51,7 +93,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     if (token) h.set("Authorization", `Bearer ${token}`);
   }
 
-  const res = await fetch(`${API_URL}${path}`, { ...rest, headers: h });
+  const res = await send(`${API_URL}${path}`, { ...rest, headers: h });
 
   if (res.status === 401 && auth) {
     clearToken();
@@ -69,7 +111,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   }
 
   if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError(MESSAGES.server, res.status);
+  }
 }
 
 export const api = {
@@ -125,32 +171,54 @@ export const api = {
       `/chat/${documentId}/history/${conversationId}`,
     );
   },
+
+  deleteConversation(documentId: string, conversationId: string) {
+    return request<void>(`/chat/${documentId}/conversations/${conversationId}`, {
+      method: "DELETE",
+    });
+  },
 };
 
 export type StreamEvent =
-  | { type: "start"; conversation_id: string }
+  | { type: "start"; conversation_id: string; user_message_id: string }
   | { type: "status"; message: string }
   | { type: "token"; content: string }
-  | { type: "done"; conversation_id: string; sources: string[]; error?: string }
+  | {
+      type: "done";
+      conversation_id: string;
+      assistant_message_id: string | null;
+      sources: string[];
+      error?: string;
+    }
   | { type: "error"; message: string };
+
+export type ChatAsk = {
+  question: string;
+  conversationId: string | null;
+  /** Replace this earlier question (and everything after it). */
+  editMessageId?: string;
+  /** The earlier question or answer this question is about. */
+  replyToMessageId?: string;
+};
 
 export async function streamChat(
   documentId: string,
-  question: string,
-  conversationId: string | null,
+  ask: ChatAsk,
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const token = getToken();
-  const res = await fetch(`${API_URL}/chat/${documentId}/stream`, {
+  const res = await send(`${API_URL}/chat/${documentId}/stream`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({
-      question,
-      conversation_id: conversationId,
+      question: ask.question,
+      conversation_id: ask.conversationId,
+      edit_message_id: ask.editMessageId ?? null,
+      reply_to_message_id: ask.replyToMessageId ?? null,
     }),
     signal,
   });
@@ -158,7 +226,7 @@ export async function streamChat(
   if (res.status === 401) {
     clearToken();
     window.location.href = "/login";
-    throw new ApiError("Unauthorized", 401);
+    throw new ApiError(MESSAGES.session, 401);
   }
 
   if (!res.ok) {
@@ -166,7 +234,7 @@ export async function streamChat(
   }
 
   if (!res.body) {
-    throw new ApiError("No response body from stream", 500);
+    throw new ApiError(MESSAGES.server, 500);
   }
 
   const reader = res.body.getReader();
@@ -174,7 +242,14 @@ export async function streamChat(
   let buffer = "";
 
   while (true) {
-    const { done, value } = await reader.read();
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch (err) {
+      if (isAbort(err)) throw err;
+      throw new ApiError(MESSAGES.dropped, 0);
+    }
+    const { done, value } = chunk;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const parts = buffer.split("\n\n");

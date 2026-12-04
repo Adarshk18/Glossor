@@ -13,7 +13,12 @@ from app.services.pdf_service import PDFExtractionError, count_pdf_pages
 
 logger = logging.getLogger(__name__)
 
-UPLOAD_FAILED_MESSAGE = "Couldn't send the PDF to Claude. Please upload it again."
+UPLOAD_FAILED_MESSAGE = (
+    "We couldn't get this PDF ready for Claude. Please delete it and upload it again."
+)
+PROCESSING_FAILED_MESSAGE = (
+    "Something went wrong while reading this PDF. Please delete it and upload it again."
+)
 
 
 def process_document(document_id: uuid.UUID) -> None:
@@ -52,18 +57,14 @@ def process_document(document_id: uuid.UUID) -> None:
             db.rollback()
             logger.exception("Uploading document %s to Anthropic failed", document_id)
             _mark_failed(db, document_id, UPLOAD_FAILED_MESSAGE)
-        except Exception as e:
+        except Exception:
             db.rollback()
             logger.exception("Document %s failed during processing", document_id)
             # The PDF may have reached Anthropic before saving the result
             # failed (for example, the document was deleted meanwhile).
             if file_id is not None:
                 _delete_quietly(file_id)
-            _mark_failed(
-                db,
-                document_id,
-                f"An unexpected error occurred during processing: {e}",
-            )
+            _mark_failed(db, document_id, PROCESSING_FAILED_MESSAGE)
     finally:
         db.close()
 

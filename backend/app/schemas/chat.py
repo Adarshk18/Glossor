@@ -8,6 +8,12 @@ from pydantic import BaseModel, ConfigDict, Field
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=8000)
     conversation_id: Optional[uuid.UUID] = None
+    # Edit and resend: this earlier question of the conversation, and every
+    # message after it, are replaced by `question` and its new answer.
+    edit_message_id: Optional[uuid.UUID] = None
+    # Tag: an earlier question or answer of the conversation that this
+    # question is about.
+    reply_to_message_id: Optional[uuid.UUID] = None
 
 
 class ChatMessageResponse(BaseModel):
@@ -17,6 +23,8 @@ class ChatMessageResponse(BaseModel):
     role: str
     content: Optional[str] = None
     conversation_id: uuid.UUID
+    reply_to_id: Optional[uuid.UUID] = None
+    sources: Optional[list[str]] = None
     created_at: datetime
 
 
@@ -28,6 +36,8 @@ class ChatResponse(BaseModel):
     answer: str
     conversation_id: uuid.UUID
     sources: list[str]
+    user_message_id: uuid.UUID
+    assistant_message_id: Optional[uuid.UUID] = None
 
 
 class ConversationHistoryResponse(BaseModel):

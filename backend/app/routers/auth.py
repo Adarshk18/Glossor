@@ -17,7 +17,7 @@ def signup(user_in: UserCreate, db: Session = Depends(get_db)):
     if existing_user is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="An account with this email already exists.",
+            detail="There's already an account with this email. Please log in instead.",
         )
 
     new_user = User(
@@ -36,7 +36,7 @@ def signup(user_in: UserCreate, db: Session = Depends(get_db)):
 def login(credentials: UserLogin, db: Session = Depends(get_db)):
     invalid_credentials = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid email or password",
+        detail="That email and password don't match. Please try again.",
     )
 
     user = db.query(User).filter(User.email == credentials.email.lower()).first()

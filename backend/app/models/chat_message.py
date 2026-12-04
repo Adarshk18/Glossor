@@ -53,6 +53,17 @@ class ChatMessage(Base):
     tool_calls = Column(JSON, nullable=True)
     tool_call_id = Column(String, nullable=True)
 
+    # On a question: the earlier message (question or answer) the user
+    # tagged. Claude gets that message quoted ahead of the question.
+    reply_to_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("chat_messages.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    # On an answer: the cited pages, "Page N: passage", shown under it.
+    sources = Column(JSON, nullable=True)
+
     created_at = Column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

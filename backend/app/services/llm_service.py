@@ -38,6 +38,12 @@ DOCUMENT_TOO_LONG_MESSAGE = (
     "This PDF is too long for Claude to read in one go. Try a shorter PDF, "
     "or split it into parts."
 )
+CLAUDE_BUSY_MESSAGE = (
+    "Claude is very busy right now. Please try again in a minute."
+)
+CLAUDE_TIMEOUT_MESSAGE = (
+    "Claude took too long to answer. Please try again."
+)
 
 
 @dataclass
@@ -230,6 +236,10 @@ def user_message_for(exc: Exception) -> str:
     """What to tell the user when a request to Claude failed."""
     if isinstance(exc, anthropic.NotFoundError):
         return DOCUMENT_MISSING_MESSAGE
+    if isinstance(exc, (anthropic.RateLimitError, anthropic.OverloadedError)):
+        return CLAUDE_BUSY_MESSAGE
+    if isinstance(exc, anthropic.APITimeoutError):
+        return CLAUDE_TIMEOUT_MESSAGE
     if isinstance(exc, anthropic.BadRequestError):
         detail = str(exc).lower()
         if "context window" in detail or "prompt is too long" in detail:

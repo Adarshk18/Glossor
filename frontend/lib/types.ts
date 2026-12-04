@@ -16,6 +16,7 @@ export type DocumentItem = {
   filename: string;
   status: DocumentStatus;
   error_message: string | null;
+  page_count: number | null;
   created_at: string;
 };
 
@@ -29,6 +30,8 @@ export type ChatMessage = {
   role: "user" | "assistant";
   content: string | null;
   conversation_id: string;
+  reply_to_id: string | null;
+  sources: string[] | null;
   created_at: string;
 };
 
@@ -39,10 +42,16 @@ export type ConversationSummary = {
 };
 
 export type UiMessage = {
+  /** Key for React; a server id once the message is saved, else a local id. */
   id: string;
+  /** The saved message's id, needed to edit or tag it. */
+  serverId?: string;
   role: "user" | "assistant";
   content: string;
+  /** On a question: the server id of the message the user tagged. */
+  replyToId?: string;
   sources?: string[];
   status?: string;
   streaming?: boolean;
+  stopped?: boolean;
 };

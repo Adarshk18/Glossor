@@ -77,10 +77,16 @@ venv\Scripts\python scripts\smoke_test.py  # end to end against the running API 
 2. Upload a PDF (max 20 MB, up to 600 pages, not password-protected). In the background the backend checks it and uploads it to Anthropic's Files API; the document is **Ready** once Claude has its copy.
 3. Each question goes to Claude with the whole PDF (by file id), the conversation so far, and citations on. Answers stream over SSE and list the pages they cite as sources.
 4. Cost: the PDF counts as input tokens on every question (roughly 1,500–3,000 text tokens plus up to about 1,600 image tokens per page). Prompt caching stores the PDF for 5 minutes (refreshed by each question): the first read costs $5 per million tokens on `claude-opus-5-5`, repeat reads $0.20 instead of the $4 input price. Rough figures for a 20-page PDF on `claude-opus-5-5`: $0.30–0.46 for the first question, then 1–2¢ per question while the cache is warm.
-5. Deleting a document deletes Claude's copy too.
+5. In the chat:
+   - **Edit** one of your questions and send it again: that question and everything after it are replaced.
+   - **Tag** any earlier question or answer, then ask about it: Claude answers about the tagged message specifically.
+   - **Retry** the last answer, **Stop** an answer while it is being written, **Copy** any message.
+   - **New chat** starts an empty thread; **History** reopens a saved one (with its cited pages) or deletes it.
+6. Deleting a document deletes Claude's copy too.
 
 Documents uploaded with an older version (vector search) are marked failed by the migration: upload them again.
 
+How it is built, in 3 pages: `docs/Glossor-Implementation-Brief.pdf` (build it with `backend\venv\Scripts\python docs\build_implementation_brief.py`)  
 Interview-depth writeup: `docs/Glossor-Interview-Guide.pdf`  
 Free public deploy: `docs/DEPLOY.md`
 
@@ -96,6 +102,9 @@ Free public deploy: `docs/DEPLOY.md`
 | `GET` | `/documents/{id}` | Status + errors |
 | `DELETE` | `/documents/{id}` | Local file, Claude's copy, record |
 | `POST` | `/chat/{id}` | Non-streaming answer |
-| `POST` | `/chat/{id}/stream` | SSE (`start`, `status`, `token`, `done` with cited pages, `error`) |
+| `POST` | `/chat/{id}/stream` | SSE (`start` with the saved question's id, `status`, `token`, `done` with the saved answer's id and cited pages, `error`) |
 | `GET` | `/chat/{id}/conversations` | Threads for a file |
-| `GET` | `/chat/{id}/history/{conversation_id}` | Messages |
+| `GET` | `/chat/{id}/history/{conversation_id}` | Messages, with each answer's cited pages and each question's tag |
+| `DELETE` | `/chat/{id}/conversations/{conversation_id}` | Delete a thread |
+
+Both chat endpoints take `{"question", "conversation_id", "edit_message_id", "reply_to_message_id"}`. `edit_message_id` replaces that earlier question and everything after it; `reply_to_message_id` tags an earlier question or answer in the same conversation. Either one needs `conversation_id`.

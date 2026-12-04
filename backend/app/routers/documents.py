@@ -45,19 +45,19 @@ async def upload_document(
     if not _is_pdf(file):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid file type. Only PDF files are allowed.",
+            detail="Only PDF files can be uploaded.",
         )
 
     file_bytes = await file.read()
     if not file_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The uploaded file is empty.",
+            detail="That file is empty. Please choose another PDF.",
         )
     if len(file_bytes) > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File size exceeds the maximum limit of 20MB.",
+            detail="That file is larger than 20 MB. Please upload a smaller PDF.",
         )
 
     safe_filename = f"{uuid.uuid4()}.pdf"
@@ -110,7 +110,7 @@ def get_document(
     if not document:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
+            detail="We couldn't find that document. It may have been deleted.",
         )
     return document
 
@@ -130,7 +130,7 @@ def delete_document_endpoint(
     if document is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
+            detail="We couldn't find that document. It may have been deleted.",
         )
 
     try:
@@ -139,6 +139,6 @@ def delete_document_endpoint(
         logger.exception("Deleting Anthropic file for document %s failed", document.id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Couldn't delete the PDF from Claude's file storage. Please try again.",
+            detail="We couldn't delete this document just now. Please try again in a moment.",
         )
     return None
