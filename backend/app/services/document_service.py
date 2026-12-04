@@ -1,21 +1,29 @@
 import logging
+import os
 import uuid
+from pathlib import Path
 
+import anthropic
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models import Chunk, Document
-from app.services.chunking_service import chunk_text, count_tokens
-from app.services.embedding_service import embed_texts_batch
-from app.services.pdf_service import PDFExtractionError, extract_text_from_pdf
-from app.services.qdrant_service import delete_document_vectors, upsert_chunk_vector
+from app.models import Document
+from app.services import llm_service
+from app.services.pdf_service import PDFExtractionError, count_pdf_pages
 
 logger = logging.getLogger(__name__)
 
+UPLOAD_FAILED_MESSAGE = "Couldn't send the PDF to Claude. Please upload it again."
+
 
 def process_document(document_id: uuid.UUID) -> None:
-    """Ingest a PDF in a background task using a fresh database session."""
+    """Send an uploaded PDF to Anthropic's Files API (background task).
+
+    Runs with its own database session: the request's session is closed once
+    the upload response has been sent.
+    """
     db = SessionLocal()
+    file_id: str | None = None
     try:
         document = db.query(Document).filter(Document.id == document_id).first()
         if document is None:
@@ -25,47 +33,32 @@ def process_document(document_id: uuid.UUID) -> None:
         db.commit()
 
         try:
-            raw_text = extract_text_from_pdf(document.file_path)
-            text_chunks = chunk_text(raw_text)
+            page_count = count_pdf_pages(document.file_path)
+            data = Path(document.file_path).read_bytes()
+            # Named by the document id: user file names can hold characters
+            # the Files API rejects, and the title Claude sees is set per
+            # request anyway.
+            file_id = llm_service.upload_pdf(f"{document.id}.pdf", data)
 
-            if not text_chunks:
-                raise ValueError(
-                    "Document produced no usable chunks after processing."
-                )
-
-            embeddings = embed_texts_batch(text_chunks)
-
-            for index, (chunk_content, embedding) in enumerate(
-                zip(text_chunks, embeddings)
-            ):
-                vector_id = str(uuid.uuid4())
-                db.add(
-                    Chunk(
-                        document_id=document.id,
-                        chunk_index=index,
-                        content=chunk_content,
-                        vector_id=vector_id,
-                        token_count=count_tokens(chunk_content),
-                    )
-                )
-                upsert_chunk_vector(
-                    vector_id=vector_id,
-                    embedding=embedding,
-                    document_id=str(document_id),
-                    owner_id=str(document.owner_id),
-                    chunk_index=index,
-                    content=chunk_content,
-                )
-
+            document.anthropic_file_id = file_id
+            document.page_count = page_count
             document.status = "completed"
             document.error_message = None
             db.commit()
         except PDFExtractionError as e:
             db.rollback()
             _mark_failed(db, document_id, str(e))
+        except anthropic.APIError:
+            db.rollback()
+            logger.exception("Uploading document %s to Anthropic failed", document_id)
+            _mark_failed(db, document_id, UPLOAD_FAILED_MESSAGE)
         except Exception as e:
             db.rollback()
             logger.exception("Document %s failed during processing", document_id)
+            # The PDF may have reached Anthropic before saving the result
+            # failed (for example, the document was deleted meanwhile).
+            if file_id is not None:
+                _delete_quietly(file_id)
             _mark_failed(
                 db,
                 document_id,
@@ -75,31 +68,33 @@ def process_document(document_id: uuid.UUID) -> None:
         db.close()
 
 
+def _delete_quietly(file_id: str) -> None:
+    try:
+        llm_service.delete_file(file_id)
+    except Exception:
+        logger.exception("Could not delete Anthropic file %s", file_id)
+
+
 def _mark_failed(db: Session, document_id: uuid.UUID, error_message: str) -> None:
     document = db.query(Document).filter(Document.id == document_id).first()
     if document is None:
         return
-
-    try:
-        delete_document_vectors(
-            document_id=str(document.id),
-            owner_id=str(document.owner_id),
-        )
-    except Exception:
-        logger.exception(
-            "Failed to clean up Qdrant vectors after processing error for %s",
-            document_id,
-        )
-
     document.status = "failed"
     document.error_message = error_message
     db.commit()
 
 
 def delete_document(document: Document, db: Session) -> None:
-    delete_document_vectors(
-        document_id=str(document.id),
-        owner_id=str(document.owner_id),
-    )
+    """Delete the PDF at Anthropic, the local copy, then the database row.
+
+    Raises anthropic.APIError if Anthropic's copy could not be deleted, so
+    the document stays listed and the user can try again.
+    """
+    if document.anthropic_file_id:
+        llm_service.delete_file(document.anthropic_file_id)
+
+    if os.path.exists(document.file_path):
+        os.remove(document.file_path)
+
     db.delete(document)
     db.commit()

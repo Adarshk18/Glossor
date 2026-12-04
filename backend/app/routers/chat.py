@@ -36,6 +36,16 @@ def _get_owned_document(
     return document
 
 
+def _require_ready(document: Document) -> None:
+    if document.status != "completed" or not document.anthropic_file_id:
+        detail = (
+            document.error_message
+            if document.status == "failed" and document.error_message
+            else f"Document is not ready for chat yet (status: {document.status})."
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
 @router.post("/{document_id}", response_model=ChatResponse)
 def chat_with_document(
     document_id: uuid.UUID,
@@ -45,11 +55,7 @@ def chat_with_document(
 ):
     document = _get_owned_document(document_id, current_user, db)
 
-    if document.status != "completed":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Document is not ready for chat yet (status: {document.status}).",
-        )
+    _require_ready(document)
 
     result = ask_document(
         question=chat_request.question,
@@ -62,7 +68,6 @@ def chat_with_document(
         answer=result["answer"],
         conversation_id=result["conversation_id"],
         sources=result["sources"],
-        provider=result.get("provider", "openai"),
     )
 
 
@@ -147,11 +152,7 @@ def chat_with_document_stream(
     """Streaming chat via Server-Sent Events."""
     document = _get_owned_document(document_id, current_user, db)
 
-    if document.status != "completed":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Document is not ready for chat yet (status: {document.status}).",
-        )
+    _require_ready(document)
 
     def event_generator():
         for event in ask_document_stream(

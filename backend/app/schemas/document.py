@@ -12,6 +12,7 @@ class DocumentResponse(BaseModel):
     filename: str
     status: str
     error_message: Optional[str] = None
+    page_count: Optional[int] = None
     created_at: datetime
 
 

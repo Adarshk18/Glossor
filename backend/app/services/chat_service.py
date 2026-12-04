@@ -1,86 +1,59 @@
-import json
 import logging
 import uuid
-from typing import Iterator
+from typing import Any, Iterable, Iterator
 
 from sqlalchemy.orm import Session
 
 from app.models import ChatMessage, Document
-from app.services.llm_service import AssistantTurn, ChatBackend
-from app.services.tools_service import TOOLS, execute_tool_call
+from app.services import llm_service
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_ITERATIONS = 5
-
-MODEL_UNAVAILABLE_MESSAGE = (
-    "I couldn't reach the language model. Please try again in a moment."
-)
-MAX_ITERATIONS_MESSAGE = (
-    "I wasn't able to complete this request after several tool calls. "
-    "Please try rephrasing your question."
-)
-TOOL_FAILED_RESULT = (
-    "The tool failed, so no result is available. Tell the user the document "
-    "search is temporarily unavailable."
-)
-
 SYSTEM_PROMPT = (
-    "You are a helpful assistant that answers questions about a "
-    "specific document the user has uploaded. Use the search_document "
-    "tool whenever a question requires information FROM the document's "
-    "content. Use get_document_info for questions about the document "
-    "itself (filename, upload date). If the document doesn't contain "
-    "relevant information to answer a question, say so honestly rather "
-    "than making something up. Keep answers clear and concise, and "
-    "cite specific details from the retrieved passages when relevant. "
-    "The chat window shows plain text, so do not use Markdown (no ** for "
-    "bold, no # headings, no tables); use short paragraphs, and lines "
-    "starting with '- ' for lists."
+    "You answer questions about the PDF document the user uploaded, which is "
+    "attached at the start of the conversation together with its file name, "
+    "upload date and page count. Answer from the document. If it doesn't "
+    "contain the answer, say so plainly instead of guessing. Keep answers "
+    "clear and concise, written in your own sentences: do not paste passages "
+    "from the document into the answer, because the passages you cite are "
+    "shown to the user separately, with their page numbers. The chat window "
+    "shows plain text, so do not use "
+    "Markdown (no ** for bold, no # headings, no tables); use short "
+    "paragraphs, and lines starting with '- ' for lists."
 )
 
+READING_STATUS = "Reading the document…"
 
-def _drop_incomplete_tool_exchanges(entries: list[dict]) -> list[dict]:
-    """Remove tool calls whose results were never saved, and stray results.
 
-    A stream the client abandons mid-tool-call leaves an assistant tool call
-    without its results. Every provider rejects that history, which would
-    break the conversation for good.
+class DocumentNotReady(ValueError):
+    """The document has no Anthropic copy to read yet."""
+
+
+def _turns_from_rows(rows: Iterable[Any]) -> list[tuple[str, str]]:
+    """The questions and answers of a stored conversation, oldest first.
+
+    Conversations from before Claude read the whole PDF also hold tool calls
+    and tool results; only their questions and final answers are kept.
     """
-    cleaned: list[dict] = []
-    i = 0
-    while i < len(entries):
-        entry = entries[i]
-        if entry["role"] == "assistant" and entry.get("tool_calls"):
-            call_ids = [tc.get("id") for tc in entry["tool_calls"]]
-            j = i + 1
-            results: list[dict] = []
-            while j < len(entries) and entries[j]["role"] == "tool":
-                results.append(entries[j])
-                j += 1
-            answered = {r.get("tool_call_id") for r in results}
-            if all(call_id in answered for call_id in call_ids):
-                cleaned.append(entry)
-                cleaned.extend(r for r in results if r.get("tool_call_id") in call_ids)
-            i = j
+    turns: list[tuple[str, str]] = []
+    for row in rows:
+        if row.role not in ("user", "assistant") or not row.content:
             continue
-        if entry["role"] == "tool":
-            i += 1
+        if row.tool_calls:
             continue
-        cleaned.append(entry)
-        i += 1
-    return cleaned
+        turns.append((row.role, row.content))
+    return turns
 
 
-def _load_conversation_history(
+def _load_conversation(
     conversation_id: uuid.UUID,
     document_id: uuid.UUID,
     owner_id: uuid.UUID,
     db: Session,
-) -> list[dict]:
+) -> list[tuple[str, str]]:
     # Scoped to the owner and document: a conversation_id sent by a client
     # must never pull another user's messages into the model's context.
-    messages = (
+    rows = (
         db.query(ChatMessage)
         .filter(
             ChatMessage.conversation_id == conversation_id,
@@ -90,21 +63,7 @@ def _load_conversation_history(
         .order_by(ChatMessage.created_at.asc())
         .all()
     )
-
-    formatted = []
-    for m in messages:
-        if m.role == "system":
-            continue
-        entry: dict = {"role": m.role}
-        if m.content is not None:
-            entry["content"] = m.content
-        if m.tool_calls is not None:
-            entry["tool_calls"] = m.tool_calls
-        if m.tool_call_id is not None:
-            entry["tool_call_id"] = m.tool_call_id
-        formatted.append(entry)
-
-    return _drop_incomplete_tool_exchanges(formatted)
+    return _turns_from_rows(rows)
 
 
 def _save_message(
@@ -112,22 +71,25 @@ def _save_message(
     document_id: uuid.UUID,
     owner_id: uuid.UUID,
     role: str,
+    content: str,
     db: Session,
-    content: str | None = None,
-    tool_calls: list | None = None,
-    tool_call_id: str | None = None,
 ) -> None:
-    msg = ChatMessage(
-        conversation_id=conversation_id,
-        document_id=document_id,
-        owner_id=owner_id,
-        role=role,
-        content=content,
-        tool_calls=tool_calls,
-        tool_call_id=tool_call_id,
+    db.add(
+        ChatMessage(
+            conversation_id=conversation_id,
+            document_id=document_id,
+            owner_id=owner_id,
+            role=role,
+            content=content,
+        )
     )
-    db.add(msg)
     db.commit()
+
+
+def _document_context(document: Document) -> str:
+    uploaded = document.created_at.strftime("%d %B %Y")
+    pages = f"{document.page_count} pages" if document.page_count else "page count unknown"
+    return f"File name: {document.filename}. Uploaded on {uploaded}. {pages}."
 
 
 def _start_question(
@@ -140,82 +102,27 @@ def _start_question(
     if conversation_id is None:
         conversation_id = uuid.uuid4()
 
-    document = db.query(Document).filter(Document.id == document_id).first()
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id, Document.owner_id == owner_id)
+        .first()
+    )
     if document is None:
         raise ValueError("Document not found.")
+    if document.status != "completed" or not document.anthropic_file_id:
+        raise DocumentNotReady("Document is not ready for chat.")
 
-    history = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        *_load_conversation_history(conversation_id, document_id, owner_id, db),
-        {"role": "user", "content": question},
-    ]
-    _save_message(conversation_id, document_id, owner_id, "user", db, content=question)
-    return conversation_id, history
-
-
-def _run_tool_turn(
-    turn: AssistantTurn,
-    history: list[dict],
-    conversation_id: uuid.UUID,
-    document_id: uuid.UUID,
-    owner_id: uuid.UUID,
-    db: Session,
-    sources_used: list[str],
-) -> Iterator[str]:
-    """Record the tool calls, run each tool and record its result.
-
-    Yields each tool's name just before it runs.
-    """
-    tool_calls = turn.openai_tool_calls()
-    history.append(
-        {"role": "assistant", "content": turn.content or None, "tool_calls": tool_calls}
-    )
-    _save_message(
-        conversation_id,
-        document_id,
-        owner_id,
-        "assistant",
-        db,
-        content=turn.content or None,
-        tool_calls=tool_calls,
+    turns = _load_conversation(conversation_id, document_id, owner_id, db)
+    turns.append(("user", question))
+    messages = llm_service.build_messages(
+        llm_service.document_block(
+            document.anthropic_file_id, document.filename, _document_context(document)
+        ),
+        turns,
     )
 
-    for tc in turn.tool_calls:
-        yield tc.name
-
-        try:
-            arguments = json.loads(tc.arguments) if tc.arguments else {}
-        except json.JSONDecodeError:
-            arguments = {}
-        if not isinstance(arguments, dict):
-            arguments = {}
-
-        try:
-            result = execute_tool_call(
-                tool_name=tc.name,
-                tool_arguments=arguments,
-                document_id=str(document_id),
-                owner_id=str(owner_id),
-                db=db,
-            )
-        except Exception:
-            logger.exception("Tool %s failed", tc.name)
-            db.rollback()
-            result = TOOL_FAILED_RESULT
-        else:
-            if tc.name == "search_document":
-                sources_used.append(result)
-
-        history.append({"role": "tool", "tool_call_id": tc.id, "content": result})
-        _save_message(
-            conversation_id,
-            document_id,
-            owner_id,
-            "tool",
-            db,
-            content=result,
-            tool_call_id=tc.id,
-        )
+    _save_message(conversation_id, document_id, owner_id, "user", question, db)
+    return conversation_id, messages
 
 
 def ask_document(
@@ -225,50 +132,29 @@ def ask_document(
     conversation_id: uuid.UUID | None,
     db: Session,
 ) -> dict:
-    conversation_id, history = _start_question(
+    conversation_id, messages = _start_question(
         question, document_id, owner_id, conversation_id, db
     )
 
-    sources_used: list[str] = []
-    backend = ChatBackend()
-
-    def result(answer: str) -> dict:
+    try:
+        answer = llm_service.complete_answer(SYSTEM_PROMPT, messages)
+    except Exception as exc:
+        # Not saved: an error note in the history would be sent to Claude
+        # with every later question.
+        logger.exception("Claude request failed")
         return {
-            "answer": answer,
+            "answer": llm_service.user_message_for(exc),
             "conversation_id": conversation_id,
-            "sources": sources_used,
-            "provider": backend.provider,
+            "sources": [],
         }
 
-    for _ in range(MAX_TOOL_ITERATIONS):
-        try:
-            turn = backend.complete(messages=history, tools=TOOLS)
-        except Exception:
-            logger.exception("Chat completion failed on every provider")
-            _save_message(
-                conversation_id,
-                document_id,
-                owner_id,
-                "assistant",
-                db,
-                content=MODEL_UNAVAILABLE_MESSAGE,
-            )
-            return result(MODEL_UNAVAILABLE_MESSAGE)
-
-        if turn.tool_calls:
-            for _name in _run_tool_turn(
-                turn, history, conversation_id, document_id, owner_id, db, sources_used
-            ):
-                pass
-            continue
-
-        history.append({"role": "assistant", "content": turn.content})
-        _save_message(
-            conversation_id, document_id, owner_id, "assistant", db, content=turn.content
-        )
-        return result(turn.content)
-
-    return result(MAX_ITERATIONS_MESSAGE)
+    if answer.text:
+        _save_message(conversation_id, document_id, owner_id, "assistant", answer.text, db)
+    return {
+        "answer": answer.text,
+        "conversation_id": conversation_id,
+        "sources": answer.sources,
+    }
 
 
 def ask_document_stream(
@@ -277,59 +163,34 @@ def ask_document_stream(
     owner_id: uuid.UUID,
     conversation_id: uuid.UUID | None,
     db: Session,
-):
-    conversation_id, history = _start_question(
+) -> Iterator[dict]:
+    conversation_id, messages = _start_question(
         question, document_id, owner_id, conversation_id, db
     )
 
     yield {"type": "start", "conversation_id": str(conversation_id)}
+    yield {"type": "status", "message": READING_STATUS}
 
-    sources_used: list[str] = []
-    backend = ChatBackend()
-    announced_provider: str | None = None
-
-    for _ in range(MAX_TOOL_ITERATIONS):
-        turn: AssistantTurn | None = None
-        try:
-            for kind, value in backend.stream(messages=history, tools=TOOLS):
-                if kind == "provider":
-                    if value != announced_provider:
-                        announced_provider = value
-                        yield {"type": "provider", "name": value}
-                elif kind == "token":
-                    yield {"type": "token", "content": value}
-                elif kind == "turn":
-                    turn = value
-        except Exception:
-            logger.exception("Streaming chat failed on every provider")
-            yield {"type": "error", "message": MODEL_UNAVAILABLE_MESSAGE}
-            return
-
-        if turn is None:
-            yield {"type": "error", "message": MODEL_UNAVAILABLE_MESSAGE}
-            return
-
-        if turn.tool_calls:
-            for name in _run_tool_turn(
-                turn, history, conversation_id, document_id, owner_id, db, sources_used
-            ):
-                yield {"type": "tool_call", "name": name}
-            continue
-
-        history.append({"role": "assistant", "content": turn.content})
-        _save_message(
-            conversation_id, document_id, owner_id, "assistant", db, content=turn.content
-        )
-        yield {
-            "type": "done",
-            "conversation_id": str(conversation_id),
-            "sources": sources_used,
-        }
+    answer: llm_service.Answer | None = None
+    try:
+        for kind, value in llm_service.stream_answer(SYSTEM_PROMPT, messages):
+            if kind == "token":
+                yield {"type": "token", "content": value}
+            elif kind == "answer":
+                answer = value
+    except Exception as exc:
+        logger.exception("Streaming Claude request failed")
+        yield {"type": "error", "message": llm_service.user_message_for(exc)}
         return
 
+    if answer is None:
+        yield {"type": "error", "message": llm_service.MODEL_UNAVAILABLE_MESSAGE}
+        return
+
+    if answer.text:
+        _save_message(conversation_id, document_id, owner_id, "assistant", answer.text, db)
     yield {
         "type": "done",
         "conversation_id": str(conversation_id),
-        "sources": sources_used,
-        "error": "Max tool iterations reached.",
+        "sources": answer.sources,
     }

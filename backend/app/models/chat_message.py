@@ -42,19 +42,15 @@ class ChatMessage(Base):
         index=True,
     )
 
-    # "user" | "assistant" | "tool" - mirrors OpenAI's own role values
-    # exactly, so stored history maps directly back into API calls.
+    # "user" (a question) or "assistant" (Claude's answer). Conversations
+    # from before Claude read the whole PDF can also hold "tool" rows.
     role = Column(String, nullable=False)
 
-    # The message text. Nullable because an assistant message that is
-    # PURELY a tool call can have no human-readable content at all.
     content = Column(Text, nullable=True)
 
-    # If role == "assistant" and the model decided to call a function,
-    # this stores the raw tool call payload as JSON.
+    # Only set on rows from the old search-tool design; new rows leave
+    # these empty and chat history skips rows that have tool_calls.
     tool_calls = Column(JSON, nullable=True)
-
-    # If role == "tool", which tool call this message is the result of.
     tool_call_id = Column(String, nullable=True)
 
     created_at = Column(

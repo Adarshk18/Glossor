@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, DateTime, ForeignKey
+from sqlalchemy import Column, String, DateTime, ForeignKey, Integer
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -19,13 +19,14 @@ class Document(Base):
     file_path = Column(String, nullable=False)
     status = Column(String, nullable=False, default="pending")
     error_message = Column(String, nullable=True)
+    # Set once the PDF is uploaded to Anthropic's Files API. Never accepted
+    # from clients: any file id in the workspace would be readable.
+    anthropic_file_id = Column(String, nullable=True)
+    page_count = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(
         timezone.utc), nullable=False)
     owner = relationship(
         "User", back_populates="documents")
-    chunks = relationship(
-        "Chunk", back_populates="document", cascade="all, delete-orphan",
-    )
 
     def __repr__(self) -> str:
         return f"<Document id={self.id} filename={self.filename} status={self.status}>"

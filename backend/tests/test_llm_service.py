@@ -1,206 +1,342 @@
+from types import SimpleNamespace
+
+import anthropic
+import httpx2
 import pytest
 
 from app.config import Settings
 from app.services import llm_service
 from app.services.llm_service import (
-    AssistantTurn,
-    ChatBackend,
-    NoProviderAvailable,
-    to_anthropic_messages,
-    to_anthropic_tools,
+    DOCUMENT_MISSING_MESSAGE,
+    DOCUMENT_TOO_LONG_MESSAGE,
+    MODEL_UNAVAILABLE_MESSAGE,
+    REFUSAL_NOTE,
+    answer_from,
+    build_messages,
+    document_block,
+    user_message_for,
 )
-from app.services.tools_service import TOOLS
+
+DOC = document_block("file_abc", "invoice.pdf", "File name: invoice.pdf.")
 
 
-def _tool_call(call_id, name="search_document", arguments='{"query": "total"}'):
-    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+# --- request shape -----------------------------------------------------------
 
 
-def test_system_prompt_moves_to_system_field():
-    system, messages = to_anthropic_messages(
-        [
-            {"role": "system", "content": "Be brief."},
-            {"role": "user", "content": "Hi"},
-        ]
-    )
-    assert system == "Be brief."
-    assert messages == [{"role": "user", "content": "Hi"}]
-
-
-def test_tool_calls_and_results_convert_to_claude_blocks():
-    _, messages = to_anthropic_messages(
-        [
-            {"role": "user", "content": "What is the total?"},
-            {
-                "role": "assistant",
-                "content": "Searching.",
-                "tool_calls": [_tool_call("call.1"), _tool_call("call_2", "get_document_info", "{}")],
-            },
-            {"role": "tool", "tool_call_id": "call.1", "content": "Total: $5"},
-            {"role": "tool", "tool_call_id": "call_2", "content": ""},
-            {"role": "assistant", "content": "It is $5."},
-        ]
-    )
-
-    assistant = messages[1]
-    assert assistant["role"] == "assistant"
-    assert assistant["content"][0] == {"type": "text", "text": "Searching."}
-    assert assistant["content"][1] == {
-        "type": "tool_use",
-        "id": "call_1",  # "." is not allowed in Claude tool ids
-        "name": "search_document",
-        "input": {"query": "total"},
+def test_document_block_reads_the_file_with_citations_and_a_cache_breakpoint():
+    assert DOC == {
+        "type": "document",
+        "source": {"type": "file", "file_id": "file_abc"},
+        "title": "invoice.pdf",
+        "context": "File name: invoice.pdf.",
+        "citations": {"enabled": True},
+        "cache_control": {"type": "ephemeral"},
     }
 
-    # Both results share one user message, ids match the sanitized tool_use ids.
-    results = messages[2]
-    assert results["role"] == "user"
-    assert [b["tool_use_id"] for b in results["content"]] == ["call_1", "call_2"]
-    assert results["content"][1]["content"] == "(no output)"
 
-    assert messages[3] == {"role": "assistant", "content": "It is $5."}
+def test_pdf_goes_first_in_the_first_question_only():
+    messages = build_messages(
+        DOC, [("user", "Q1"), ("assistant", "A1"), ("user", "Q2")]
+    )
+    assert messages == [
+        {"role": "user", "content": [DOC, {"type": "text", "text": "Q1"}]},
+        {"role": "assistant", "content": "A1"},
+        {"role": "user", "content": "Q2"},
+    ]
 
 
-def test_raw_claude_turn_is_replayed_unchanged():
-    raw_blocks = [object(), object()]  # stands in for thinking + tool_use blocks
-    _, messages = to_anthropic_messages(
+def test_question_without_an_answer_is_joined_with_the_next():
+    messages = build_messages(DOC, [("user", "Q1"), ("user", "Q2")])
+    assert messages == [
+        {"role": "user", "content": [DOC, {"type": "text", "text": "Q1\n\nQ2"}]},
+    ]
+
+
+def test_empty_turns_other_roles_and_a_leading_answer_are_dropped():
+    messages = build_messages(
+        DOC,
         [
-            {"role": "user", "content": "Q"},
-            {"role": "assistant", "content": None, "tool_calls": [_tool_call("toolu_1")]},
-            {"role": "tool", "tool_call_id": "toolu_1", "content": "R"},
+            ("assistant", "stray"),
+            ("system", "ignored"),
+            ("user", "Q1"),
+            ("assistant", ""),
+            ("tool", "R"),
+            ("user", "Q2"),
         ],
-        raw_turns={"toolu_1": raw_blocks},
     )
-    assert messages[1] == {"role": "assistant", "content": raw_blocks}
+    assert messages == [
+        {"role": "user", "content": [DOC, {"type": "text", "text": "Q1\n\nQ2"}]},
+    ]
 
 
-def test_empty_assistant_messages_are_skipped():
-    _, messages = to_anthropic_messages(
+def test_request_caches_and_falls_back(monkeypatch):
+    monkeypatch.setattr(llm_service.settings, "ANTHROPIC_EFFORT", "medium")
+    monkeypatch.setattr(llm_service.settings, "ANTHROPIC_REFUSAL_FALLBACK", True)
+    kwargs = llm_service._request("system", [{"role": "user", "content": "Q"}])
+    assert kwargs["cache_control"] == {"type": "ephemeral"}
+    assert kwargs["output_config"] == {"effort": "medium"}
+    assert kwargs["fallbacks"] == "default"
+    assert kwargs["betas"] == [llm_service.FALLBACK_BETA]
+    assert kwargs["system"] == "system"
+    assert "tools" not in kwargs
+
+
+def test_request_without_effort_or_fallback(monkeypatch):
+    monkeypatch.setattr(llm_service.settings, "ANTHROPIC_EFFORT", "")
+    monkeypatch.setattr(llm_service.settings, "ANTHROPIC_REFUSAL_FALLBACK", False)
+    kwargs = llm_service._request("system", [])
+    assert "output_config" not in kwargs
+    assert "fallbacks" not in kwargs and "betas" not in kwargs
+
+
+# --- answers and sources -----------------------------------------------------
+
+
+def _page(text, start, end):
+    return SimpleNamespace(
+        type="page_location",
+        cited_text=text,
+        start_page_number=start,
+        end_page_number=end,
+    )
+
+
+def _text(text, citations=None):
+    return SimpleNamespace(type="text", text=text, citations=citations)
+
+
+def _message(blocks, stop_reason="end_turn"):
+    return SimpleNamespace(content=blocks, stop_reason=stop_reason)
+
+
+def test_answer_joins_text_blocks_and_lists_cited_pages_once():
+    message = _message(
         [
-            {"role": "user", "content": "Q1"},
-            {"role": "assistant", "content": ""},
-            {"role": "user", "content": "Q2"},
+            SimpleNamespace(type="thinking", thinking="..."),
+            _text("The total is "),
+            _text("535.00 USD", [_page("Total due: 535.00 USD ", 1, 2)]),
+            _text(", billed to "),
+            _text("Harbor Lane Bakery", [_page("Billed to: Harbor Lane Bakery", 2, 4)]),
+            _text(".", [_page("Total due: 535.00 USD", 1, 2)]),
         ]
     )
-    assert [m["content"] for m in messages] == ["Q1", "Q2"]
+    answer = answer_from(message)
+    assert answer.text == "The total is 535.00 USD, billed to Harbor Lane Bakery."
+    assert answer.sources == [
+        "Page 1: Total due: 535.00 USD",
+        "Pages 2-3: Billed to: Harbor Lane Bakery",
+    ]
 
 
-def test_bad_tool_arguments_become_empty_input():
-    _, messages = to_anthropic_messages(
+def test_answer_without_citations_has_no_sources():
+    assert answer_from(_message([_text("Not in the document.")])).sources == []
+
+
+def test_refusal_gets_a_note():
+    assert answer_from(_message([_text("Partial")], "refusal")).text == (
+        f"Partial\n\n{REFUSAL_NOTE}"
+    )
+    assert answer_from(_message([], "refusal")).text == REFUSAL_NOTE
+
+
+PAGE_TEXT = "Billed to: Harbor Lane Bakery\r\nTotal due: 535.00 USD\r\nPayment terms: net 30 days"
+
+
+def test_pasted_page_excerpt_is_set_off_as_a_quote():
+    excerpt = _page(PAGE_TEXT, 1, 2)
+    message = _message(
         [
-            {"role": "user", "content": "Q"},
-            {"role": "assistant", "tool_calls": [_tool_call("a", arguments="not json")]},
-            {"role": "tool", "tool_call_id": "a", "content": "R"},
+            _text("The total due is 535.00 USD. "),
+            _text("Billed to: Harbor Lane Bakery\nTotal due: 535.00 USD", [excerpt]),
+            _text("\n\nIt is due in 30 days."),
         ]
     )
-    assert messages[1]["content"][0]["input"] == {}
+    assert answer_from(message).text == (
+        "The total due is 535.00 USD. \n"
+        "“Billed to: Harbor Lane Bakery\nTotal due: 535.00 USD” (page 1)"
+        "\n\nIt is due in 30 days."
+    )
 
 
-def test_tools_convert_to_input_schema():
-    converted = to_anthropic_tools(TOOLS)
-    assert [t["name"] for t in converted] == ["search_document", "get_document_info"]
-    assert converted[0]["input_schema"]["required"] == ["query"]
+def test_cited_phrases_inside_a_sentence_are_left_alone():
+    excerpt = _page(PAGE_TEXT, 1, 2)
+    message = _message(
+        [
+            _text("Charges:\n- "),
+            _text("Total due: 535.00 USD", [excerpt]),  # verbatim, but mid-list
+            _text(", payable "),
+            _text("within thirty days", [excerpt]),  # Claude's own words
+            _text("."),
+        ]
+    )
+    assert answer_from(message).text == (
+        "Charges:\n- Total due: 535.00 USD, payable within thirty days."
+    )
 
 
-# --- provider fallback -----------------------------------------------------
+def test_cited_values_after_a_label_stay_on_their_line():
+    excerpt = _page(PAGE_TEXT, 1, 2)
+    message = _message(
+        [
+            _text("Amounts:\n- Total: "),
+            _text("Total due: 535.00 USD", [excerpt]),
+            _text("\n- Terms:\n"),
+            _text("Payment terms: net 30 days", [excerpt]),
+        ]
+    )
+    assert answer_from(message).text == (
+        "Amounts:\n- Total: Total due: 535.00 USD\n- Terms:\nPayment terms: net 30 days"
+    )
 
 
-@pytest.fixture
-def two_providers(monkeypatch):
+def test_an_answer_that_is_only_an_excerpt_is_shown_as_is():
+    message = _message([_text("Payment terms: net 30 days", [_page(PAGE_TEXT, 1, 2)])])
+    assert answer_from(message).text == "Payment terms: net 30 days"
+
+
+class _FakeStream:
+    def __init__(self, events, final):
+        self._events = events
+        self._final = final
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        return iter(self._events)
+
+    def get_final_message(self):
+        return self._final
+
+
+def _ev(kind, index, **delta):
+    if kind == "start":
+        return SimpleNamespace(
+            type="content_block_start", index=index, content_block=SimpleNamespace(**delta)
+        )
+    if kind == "stop":
+        return SimpleNamespace(type="content_block_stop", index=index)
+    return SimpleNamespace(
+        type="content_block_delta", index=index, delta=SimpleNamespace(**delta)
+    )
+
+
+def _stream_with(monkeypatch, events, final):
+    fake_client = SimpleNamespace(
+        beta=SimpleNamespace(
+            messages=SimpleNamespace(stream=lambda **kw: _FakeStream(events, final))
+        )
+    )
+    monkeypatch.setattr(llm_service, "client", lambda: fake_client)
+    return list(llm_service.stream_answer("system", []))
+
+
+def test_stream_shows_uncited_text_at_once_and_cited_blocks_whole(monkeypatch):
+    excerpt = _page(PAGE_TEXT, 1, 2)
+    blocks = [
+        _text("The total is 535.00 USD. "),
+        _text("Total due: 535.00 USD", [excerpt]),
+        _text("\n\nDue in 30 days."),
+    ]
+    events = [
+        _ev("start", 0, type="thinking"),
+        _ev("delta", 0, type="thinking_delta", thinking="..."),
+        _ev("stop", 0),
+        _ev("start", 1, type="text", text=""),
+        _ev("delta", 1, type="text_delta", text="The total is "),
+        _ev("delta", 1, type="text_delta", text="535.00 USD. "),
+        _ev("stop", 1),
+        _ev("start", 2, type="text", text=""),
+        _ev("delta", 2, type="citations_delta", citation=excerpt),
+        _ev("delta", 2, type="text_delta", text="Total due: "),
+        _ev("delta", 2, type="text_delta", text="535.00 USD"),
+        _ev("stop", 2),
+        _ev("start", 3, type="text", text=""),
+        _ev("delta", 3, type="text_delta", text="\n\nDue in 30 days."),
+        _ev("stop", 3),
+    ]
+    result = _stream_with(monkeypatch, events, _message(blocks))
+
+    tokens = [v for k, v in result if k == "token"]
+    assert tokens == [
+        "The total is ",
+        "535.00 USD. ",
+        "\n“Total due: 535.00 USD” (page 1)",
+        "\n\nDue in 30 days.",
+    ]
+    kind, answer = result[-1]
+    assert kind == "answer"
+    # What was streamed is what gets saved, and matches the non-streamed form.
+    assert answer.text == "".join(tokens) == answer_from(_message(blocks)).text
+    assert answer.sources == [
+        "Page 1: Billed to: Harbor Lane Bakery\nTotal due: 535.00 USD\nPayment terms: net 30 days"
+    ]
+
+
+def test_stream_refusal_adds_the_note(monkeypatch):
+    events = [
+        _ev("start", 0, type="text", text=""),
+        _ev("delta", 0, type="text_delta", text="Partial"),
+        _ev("stop", 0),
+    ]
+    result = _stream_with(monkeypatch, events, _message([_text("Partial")], "refusal"))
+    assert [v for k, v in result if k == "token"] == ["Partial", f"\n\n{REFUSAL_NOTE}"]
+    assert result[-1][1].text == f"Partial\n\n{REFUSAL_NOTE}"
+
+
+# --- errors ------------------------------------------------------------------
+
+
+def _status_error(cls, code, message):
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    return cls(message, response=httpx2.Response(code, request=request), body=None)
+
+
+def test_errors_become_plain_messages():
+    assert (
+        user_message_for(_status_error(anthropic.NotFoundError, 404, "file not found"))
+        == DOCUMENT_MISSING_MESSAGE
+    )
+    assert (
+        user_message_for(
+            _status_error(anthropic.BadRequestError, 400, "Exceeds context window size")
+        )
+        == DOCUMENT_TOO_LONG_MESSAGE
+    )
+    assert (
+        user_message_for(_status_error(anthropic.BadRequestError, 400, "bad field"))
+        == MODEL_UNAVAILABLE_MESSAGE
+    )
+    assert user_message_for(RuntimeError("boom")) == MODEL_UNAVAILABLE_MESSAGE
+
+
+def test_deleting_a_missing_file_is_not_an_error(monkeypatch):
+    def gone(file_id):
+        raise _status_error(anthropic.NotFoundError, 404, "not found")
+
     monkeypatch.setattr(
-        type(llm_service.settings),
-        "chat_provider_order",
-        property(lambda self: ["first", "second"]),
+        llm_service, "client", lambda: SimpleNamespace(files=SimpleNamespace(delete=gone))
     )
-
-
-def test_complete_falls_back_and_stays_on_the_working_provider(two_providers):
-    calls = []
-
-    def fake_complete(self, provider, messages, tools):
-        calls.append(provider)
-        if provider == "first":
-            raise RuntimeError("no credits")
-        return AssistantTurn(content="ok")
-
-    backend = ChatBackend()
-    backend._complete_with = fake_complete.__get__(backend)
-
-    assert backend.complete(messages=[], tools=[]).content == "ok"
-    assert backend.provider == "second"
-    backend.complete(messages=[], tools=[])
-    assert calls == ["first", "second", "second"]
-
-
-def test_complete_raises_when_every_provider_fails(two_providers):
-    backend = ChatBackend()
-
-    def always_fail(provider, messages, tools):
-        raise RuntimeError("down")
-
-    backend._complete_with = always_fail
-    with pytest.raises(NoProviderAvailable):
-        backend.complete(messages=[], tools=[])
-
-
-def test_stream_falls_back_before_any_output(two_providers):
-    def fake_stream(provider, messages, tools):
-        if provider == "first":
-            raise RuntimeError("429")
-        yield ("token", "Hel")
-        yield ("token", "lo")
-        yield ("turn", AssistantTurn(content="Hello"))
-
-    backend = ChatBackend()
-    backend._stream_with = fake_stream
-    events = list(backend.stream(messages=[], tools=[]))
-    assert events[0] == ("provider", "second")
-    assert [v for k, v in events if k == "token"] == ["Hel", "lo"]
-    assert events[-1][0] == "turn"
-
-
-def test_stream_does_not_retry_after_tokens_were_shown(two_providers):
-    def fake_stream(provider, messages, tools):
-        yield ("token", "partial")
-        raise RuntimeError("connection dropped")
-
-    backend = ChatBackend()
-    backend._stream_with = fake_stream
-    with pytest.raises(RuntimeError, match="connection dropped"):
-        list(backend.stream(messages=[], tools=[]))
+    llm_service.delete_file("file_abc")
 
 
 # --- settings ----------------------------------------------------------------
 
 
 def _settings(**overrides):
-    base = {
-        "DATABASE_URL": "postgresql://x",
-        "SECRET_KEY": "s",
-        "OPENAI_API_KEY": "",
-        "ANTHROPIC_API_KEY": "",
-        "GROQ_API_KEY": "",
-        "EMBEDDING_PROVIDER": "local",
-    }
+    base = {"DATABASE_URL": "postgresql://x", "SECRET_KEY": "s", "ANTHROPIC_API_KEY": "k"}
     base.update(overrides)
     return Settings(_env_file=None, **base)
 
 
-def test_provider_order_skips_providers_without_keys():
-    s = _settings(CHAT_PROVIDERS="openai, anthropic ,groq", ANTHROPIC_API_KEY="k", GROQ_API_KEY="g")
-    assert s.chat_provider_order == ["anthropic", "groq"]
+def test_settings_need_an_anthropic_key():
+    with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
+        _settings(ANTHROPIC_API_KEY="  ")
 
 
-def test_settings_reject_no_usable_provider():
-    with pytest.raises(ValueError, match="No chat provider"):
-        _settings()
-
-
-def test_settings_reject_unknown_provider():
-    with pytest.raises(ValueError, match="unknown"):
-        _settings(CHAT_PROVIDERS="anthropic,gemini", ANTHROPIC_API_KEY="k")
-
-
-def test_openai_embeddings_need_an_openai_key():
-    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
-        _settings(ANTHROPIC_API_KEY="k", EMBEDDING_PROVIDER="openai")
+def test_settings_ignore_old_provider_variables():
+    s = _settings(OPENAI_API_KEY="old", EMBEDDING_PROVIDER="local", QDRANT_URL="x")
+    assert s.ANTHROPIC_CHAT_MODEL == "claude-opus-5-5"

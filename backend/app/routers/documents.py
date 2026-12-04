@@ -1,7 +1,8 @@
-import os
+import logging
 import uuid
 from pathlib import Path
 
+import anthropic
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -18,6 +19,8 @@ from app.database import get_db
 from app.models import Document, User
 from app.schemas.document import DocumentListResponse, DocumentResponse
 from app.services.document_service import delete_document, process_document
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -130,8 +133,12 @@ def delete_document_endpoint(
             detail="Document not found.",
         )
 
-    if os.path.exists(document.file_path):
-        os.remove(document.file_path)
-
-    delete_document(document, db)
+    try:
+        delete_document(document, db)
+    except anthropic.APIError:
+        logger.exception("Deleting Anthropic file for document %s failed", document.id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Couldn't delete the PDF from Claude's file storage. Please try again.",
+        )
     return None

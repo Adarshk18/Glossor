@@ -21,19 +21,6 @@ services:
       timeout: 5s
       retries: 5
 
-  # -------------------------------------------------------------
-  # Qdrant - our vector database (stores document chunk embeddings)
-  # -------------------------------------------------------------
-  qdrant:
-    image: qdrant/qdrant:v1.20.3
-    container_name: docchat_qdrant
-    restart: unless-stopped
-    ports:
-      - "6333:6333"   # REST API (what our Python client uses)
-      - "6334:6334"   # gRPC API (faster, optional, used internally by some clients)
-    volumes:
-      - qdrant_data:/qdrant/storage
-
 # -------------------------------------------------------------
 # Named volumes: Docker manages these directories so your data
 # survives container restarts. Without this, every "docker compose
@@ -41,4 +28,3 @@ services:
 # -------------------------------------------------------------
 volumes:
   postgres_data:
-  qdrant_data:

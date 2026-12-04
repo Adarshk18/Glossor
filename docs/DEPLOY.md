@@ -1,15 +1,14 @@
 # Deploy Glossor for public use (free tier)
 
-This is a four-piece deploy. Nothing here requires a credit card if you stay on the free plans, but **free web services sleep**, so the first request after idle can take 30–60 seconds.
+This is a three-piece deploy, plus an Anthropic API key. The hosting needs no credit card if you stay on the free plans, but **free web services sleep**, so the first request after idle can take 30–60 seconds. Claude usage is paid (see the end).
 
 | Piece | Free host | What it runs |
 | --- | --- | --- |
 | Frontend | [Vercel](https://vercel.com) Hobby | Next.js UI |
 | API | [Render](https://render.com) Free web service | FastAPI |
-| Postgres | [Neon](https://neon.tech) Free | users, documents, chunks, chat |
-| Vectors | [Qdrant Cloud](https://cloud.qdrant.io) Free 1 GB | embeddings |
+| Postgres | [Neon](https://neon.tech) Free | users, documents, chat |
 
-Chat can run on Anthropic (Claude), OpenAI or Groq, tried in `CHAT_PROVIDERS` order; if one fails, the next one answers. Embeddings come from OpenAI (paid) or a local CPU model (`EMBEDDING_PROVIDER=local`, free). The local model needs roughly 300 MB of RAM on top of the API, which is tight on Render's 512 MB free instance; use OpenAI embeddings there if the service runs out of memory.
+Claude is the only AI service: uploaded PDFs are stored with Anthropic's Files API, and Claude reads the whole PDF to answer each question. There is no vector database and no embedding model to host.
 
 ---
 
@@ -23,14 +22,7 @@ You will paste this into Render as `DATABASE_URL`.
 
 ---
 
-## 2. Qdrant Cloud
-
-1. Sign up at cloud.qdrant.io, create a free cluster.
-2. Copy the cluster URL (e.g. `https://xxxxx.cloud.qdrant.io`) and the API key.
-
----
-
-## 3. Render (API)
+## 2. Render (API)
 
 1. New **Web Service**, connect the GitHub repo.
 2. Root directory: `backend`
@@ -42,19 +34,10 @@ You will paste this into Render as `DATABASE_URL`.
 ENVIRONMENT=production
 DATABASE_URL=postgresql://...neon...
 SECRET_KEY=<long random string, 32+ chars>
-CHAT_PROVIDERS=anthropic,groq,openai
 ANTHROPIC_API_KEY=sk-ant-...
 ANTHROPIC_CHAT_MODEL=claude-opus-5-5
 ANTHROPIC_EFFORT=medium
-OPENAI_API_KEY=sk-...
-OPENAI_CHAT_MODEL=gpt-4o-mini
-OPENAI_EMBEDDING_MODEL=text-embedding-3-small
-GROQ_API_KEY=gsk-...
-GROQ_CHAT_MODEL=openai/gpt-oss-120b
-EMBEDDING_PROVIDER=openai
-QDRANT_URL=https://xxxxx.cloud.qdrant.io
-QDRANT_API_KEY=...
-QDRANT_COLLECTION_NAME=document_chunks
+ANTHROPIC_REFUSAL_FALLBACK=true
 FRONTEND_ORIGINS=https://YOUR-APP.vercel.app
 ```
 
@@ -66,11 +49,11 @@ alembic upgrade head
 
 Note the public URL, e.g. `https://glossor-api.onrender.com`.
 
-**Uploads:** Render’s free disk is ephemeral. Uploaded PDFs are deleted on restart. Chat still works because Qdrant + Postgres keep chunks. If you need durable files later, put PDFs on Cloudflare R2 (free) and store the URL in `file_path`.
+**Uploads:** Render’s free disk is ephemeral, so the local copy of each PDF is lost on restart. Chat keeps working: Claude reads Anthropic's copy (by the file id stored in Postgres), not the local file.
 
 ---
 
-## 4. Vercel (frontend)
+## 3. Vercel (frontend)
 
 1. Import the GitHub repo in Vercel.
 2. Root directory: `frontend`
@@ -86,7 +69,7 @@ NEXT_PUBLIC_API_URL=https://glossor-api.onrender.com
 
 ---
 
-## 5. Smoke test
+## 4. Smoke test
 
 1. Open the Vercel URL.
 2. Sign up.
@@ -111,9 +94,7 @@ If the first API call hangs ~50s, Render was asleep. Reload once.
 
 | Cost | Why |
 | --- | --- |
-| Anthropic / OpenAI chat | Whichever is first in `CHAT_PROVIDERS` |
-| OpenAI embeddings | Only with `EMBEDDING_PROVIDER=openai`; `local` is free |
-| Groq | Free tier is usually enough for fallback chat |
-| Render/Vercel/Neon/Qdrant | Free if you accept sleep + size limits |
+| Claude | Every question sends the whole PDF as input tokens; prompt caching makes follow-ups within 5 minutes much cheaper (see the README for rough figures). Storing files with the Files API is free. |
+| Render/Vercel/Neon | Free if you accept sleep + size limits |
 
 Do **not** commit API keys. Set them only in the host dashboards.

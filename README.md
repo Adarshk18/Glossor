@@ -8,28 +8,25 @@ A *gloss* is a note written in the margin of a manuscript to explain the text. A
 
 - **Frontend** — Next.js 16 (App Router) + Tailwind
 - **Backend** — FastAPI, SQLAlchemy, Alembic
-- **Postgres** — users, documents, chunks, chat history
-- **Qdrant** — vector search over document chunk embeddings
-- **Chat** — OpenAI (`gpt-4o-mini`), Anthropic Claude (`claude-opus-5-5`) and Groq (`openai/gpt-oss-120b`), tried in the order set by `CHAT_PROVIDERS`; providers without a key are skipped, and if one fails mid-question the next one finishes it
-- **Embeddings** — OpenAI `text-embedding-3-small`, or a free local CPU model (`BAAI/bge-small-en-v1.5` via fastembed) with `EMBEDDING_PROVIDER=local`
+- **Postgres** — users, documents, chat history
+- **Claude** (`claude-opus-5-5`) — the only AI service. Uploaded PDFs go to Anthropic's Files API; for every question Claude reads the whole PDF (text and page images, so scans, charts and tables count) and cites the pages it used. Prompt caching makes follow-up questions cheap.
 
 ## Prerequisites
 
-- Docker Desktop (Postgres + Qdrant)
+- Docker Desktop (Postgres)
 - Python 3.12
 - Node.js 20+
-- At least one chat key: Anthropic, OpenAI or Groq
-- For embeddings, either an OpenAI key with credits, or nothing at all with `EMBEDDING_PROVIDER=local`
+- An Anthropic API key with credits
 
 ## Run locally
 
-### 1. Databases
+### 1. Database
 
 ```bash
-docker compose up -d
+docker compose up -d --remove-orphans
 ```
 
-Postgres is on **5650**, Qdrant on **6333**.
+Postgres is on **5650**. (`--remove-orphans` also removes the old Qdrant container if you ran an earlier version.)
 
 ### 2. Backend
 
@@ -38,21 +35,22 @@ cd backend
 python -m venv venv
 # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-copy .env.example .env   # then set SECRET_KEY and your API keys (see below)
+copy .env.example .env   # then set SECRET_KEY and ANTHROPIC_API_KEY (see below)
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-API docs: http://localhost:8000/docs · Health (shows active providers): http://localhost:8000/health
+API docs: http://localhost:8000/docs · Health (shows the Claude model): http://localhost:8000/health
 
 Key settings in `backend/.env`:
 
 | Setting | What it does |
 | --- | --- |
-| `CHAT_PROVIDERS` | Order to try chat providers, e.g. `anthropic,groq,openai` |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` | Leave a key empty to skip that provider |
-| `ANTHROPIC_CHAT_MODEL`, `ANTHROPIC_EFFORT` | Claude model (default `claude-opus-5-5`) and effort (`low` to `max`) |
-| `EMBEDDING_PROVIDER` | `openai` or `local`. `local` downloads ~130 MB to `backend/.cache` on first start. Each provider has its own Qdrant collection, so re-upload PDFs after switching |
+| `ANTHROPIC_API_KEY` | Required. Used for PDF uploads (Files API) and every answer |
+| `ANTHROPIC_CHAT_MODEL`, `ANTHROPIC_EFFORT` | Claude model (default `claude-opus-5-5`) and effort (`low` to `max`, default `medium`) |
+| `ANTHROPIC_REFUSAL_FALLBACK` | `true` (default): if Claude declines a question, it is retried on another Claude model |
+
+Old `OPENAI_*`, `GROQ_*`, `CHAT_PROVIDERS`, `EMBEDDING_*` and `QDRANT_*` lines in an existing `.env` are ignored and can be deleted.
 
 ### 3. Frontend
 
@@ -70,14 +68,18 @@ Open http://localhost:3000 — sign up, upload a PDF, ask a question.
 ```bash
 cd backend
 venv\Scripts\python -m pytest -q          # unit tests, no services or API keys needed
-venv\Scripts\python scripts\smoke_test.py  # end to end against the running API (makes real model calls)
+venv\Scripts\python scripts\smoke_test.py  # end to end against the running API (makes real Claude calls)
 ```
 
 ## How it works
 
 1. Sign up / log in (JWT).
-2. Upload a PDF (max 20MB). Ingestion runs in the background: extract → chunk (~500 tokens, 50 overlap) → embed → Qdrant, scoped to that user and document.
-3. Chat streams tokens over SSE. The model must call `search_document` (vector search) before answering from the file.
+2. Upload a PDF (max 20 MB, up to 600 pages, not password-protected). In the background the backend checks it and uploads it to Anthropic's Files API; the document is **Ready** once Claude has its copy.
+3. Each question goes to Claude with the whole PDF (by file id), the conversation so far, and citations on. Answers stream over SSE and list the pages they cite as sources.
+4. Cost: the PDF counts as input tokens on every question (roughly 1,500–3,000 text tokens plus up to about 1,600 image tokens per page). Prompt caching stores the PDF for 5 minutes (refreshed by each question): the first read costs $5 per million tokens on `claude-opus-5-5`, repeat reads $0.20 instead of the $4 input price. Rough figures for a 20-page PDF on `claude-opus-5-5`: $0.30–0.46 for the first question, then 1–2¢ per question while the cache is warm.
+5. Deleting a document deletes Claude's copy too.
+
+Documents uploaded with an older version (vector search) are marked failed by the migration: upload them again.
 
 Interview-depth writeup: `docs/Glossor-Interview-Guide.pdf`  
 Free public deploy: `docs/DEPLOY.md`
@@ -92,8 +94,8 @@ Free public deploy: `docs/DEPLOY.md`
 | `POST` | `/documents/upload` | PDF only |
 | `GET` | `/documents` | List yours |
 | `GET` | `/documents/{id}` | Status + errors |
-| `DELETE` | `/documents/{id}` | File + vectors |
+| `DELETE` | `/documents/{id}` | Local file, Claude's copy, record |
 | `POST` | `/chat/{id}` | Non-streaming answer |
-| `POST` | `/chat/{id}/stream` | SSE (`token`, `tool_call`, `provider`, `done`) |
+| `POST` | `/chat/{id}/stream` | SSE (`start`, `status`, `token`, `done` with cited pages, `error`) |
 | `GET` | `/chat/{id}/conversations` | Threads for a file |
 | `GET` | `/chat/{id}/history/{conversation_id}` | Messages |

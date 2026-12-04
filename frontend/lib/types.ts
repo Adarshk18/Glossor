@@ -43,6 +43,6 @@ export type UiMessage = {
   role: "user" | "assistant";
   content: string;
   sources?: string[];
-  toolName?: string;
+  status?: string;
   streaming?: boolean;
 };

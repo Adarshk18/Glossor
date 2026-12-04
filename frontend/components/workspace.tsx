@@ -20,12 +20,6 @@ import type {
   User,
 } from "@/lib/types";
 
-const PROVIDER_LABELS: Record<string, string> = {
-  anthropic: "Claude",
-  openai: "OpenAI",
-  groq: "Groq",
-};
-
 export function Workspace() {
   const router = useRouter();
   const [bootstrapping, setBootstrapping] = useState(true);
@@ -135,7 +129,7 @@ export function Workspace() {
           <p className="font-medium">Couldn’t reach the Glossor API</p>
           <p className="mt-2 text-sm text-[var(--ink-soft)]">{loadError}</p>
           <p className="mt-3 text-sm text-[var(--ink-soft)]">
-            Make sure Postgres, Qdrant, and the FastAPI server are running.
+            Make sure Postgres and the FastAPI server are running.
           </p>
         </div>
       </div>
@@ -327,8 +321,8 @@ function EmptyLibrary({ onUpload }: { onUpload: (file: File) => Promise<void> })
       >
         <p className="text-lg font-semibold">Drop a PDF onto the desk</p>
         <p className="mt-2 text-sm text-[var(--ink-soft)]">
-          Glossor reads the file, chunks it, and lets you ask questions with
-          answers grounded in the text.
+          Claude reads the whole file, pages and pictures included, and
+          answers your questions with the pages it used.
         </p>
         <div className="mx-auto mt-6 max-w-[220px]">
           <UploadControl onUpload={onUpload} />
@@ -353,7 +347,6 @@ function ChatPane({
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
-  const [provider, setProvider] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -399,7 +392,6 @@ function ChatPane({
     setMessages([]);
     setError(null);
     setShowHistory(false);
-    setProvider(null);
   }
 
   async function onSubmit(event: FormEvent) {
@@ -438,27 +430,17 @@ function ChatPane({
         (event) => {
           if (event.type === "start") {
             setConversationId(event.conversation_id);
-          } else if (event.type === "provider") {
-            setProvider(event.name);
+          } else if (event.type === "status") {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId ? { ...m, status: event.message } : m,
+              ),
+            );
           } else if (event.type === "token") {
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
-                  ? { ...m, content: m.content + event.content, toolName: undefined }
-                  : m,
-              ),
-            );
-          } else if (event.type === "tool_call") {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? {
-                      ...m,
-                      toolName:
-                        event.name === "search_document"
-                          ? "Searching the document…"
-                          : "Looking up document info…",
-                    }
+                  ? { ...m, content: m.content + event.content, status: undefined }
                   : m,
               ),
             );
@@ -470,7 +452,7 @@ function ChatPane({
                   ? {
                       ...m,
                       streaming: false,
-                      toolName: undefined,
+                      status: undefined,
                       sources: event.sources,
                       content:
                         m.content ||
@@ -489,7 +471,7 @@ function ChatPane({
                   ? {
                       ...m,
                       streaming: false,
-                      toolName: undefined,
+                      status: undefined,
                       content: event.message,
                     }
                   : m,
@@ -533,7 +515,7 @@ function ChatPane({
     return (
       <CenteredNote
         title="Reading your document"
-        body="Extracting text, splitting it into chunks, and embedding them. This usually takes a few seconds."
+        body="Checking the PDF and handing it to Claude. This usually takes a few seconds."
       />
     );
   }
@@ -564,11 +546,6 @@ function ChatPane({
             History
             {conversations.length ? ` (${conversations.length})` : ""}
           </button>
-          {provider ? (
-            <span className="ml-2 text-[11px] uppercase tracking-wide text-[var(--ink-soft)]">
-              via {PROVIDER_LABELS[provider] ?? provider}
-            </span>
-          ) : null}
           {showHistory ? (
             <div className="absolute left-0 z-10 mt-1 w-72 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--paper-raised)] shadow-lg">
               {conversations.length === 0 ? (
@@ -625,8 +602,8 @@ function ChatPane({
             <div className="rounded-2xl border border-[var(--line)] bg-[var(--paper-raised)] p-6">
               <p className="font-medium">Ask this document anything</p>
               <p className="mt-1 text-sm text-[var(--ink-soft)]">
-                Glossor searches the file before answering, so it can cite the
-                passages it used.
+                Claude reads the whole file for every answer and cites the
+                pages it used.
               </p>
               <div className="mt-4 flex flex-wrap gap-2">
                 {[
@@ -707,8 +684,8 @@ function MessageBubble({ message }: { message: UiMessage }) {
             : "border border-[var(--line)] bg-[var(--paper-raised)]"
         }`}
       >
-        {message.toolName && !message.content ? (
-          <p className="animate-pulse text-[var(--ink-soft)]">{message.toolName}</p>
+        {message.status && !message.content ? (
+          <p className="animate-pulse text-[var(--ink-soft)]">{message.status}</p>
         ) : (
           <p className="whitespace-pre-wrap">{message.content}</p>
         )}
